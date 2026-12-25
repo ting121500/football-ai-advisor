@@ -1,3 +1,7 @@
+const IS_LOCAL_API =
+  window.location.hostname === "127.0.0.1" ||
+  window.location.hostname === "localhost";
+
 const state = {
   matches: [],
   leagues: [],
@@ -6,6 +10,7 @@ const state = {
   selectedMatchId: null,
   activeView: "top_picks", // "top_picks" | "parlays" | "match"
   topPicks: [],
+  staticSnapshot: null,
 };
 
 const els = {
@@ -34,6 +39,22 @@ function fmtKickOff(iso) {
   }
 }
 
+function fmtHktTime(tsSec) {
+  if (!tsSec) return "";
+  try {
+    return new Date(tsSec * 1000).toLocaleString("zh-HK", {
+      timeZone: "Asia/Hong_Kong",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  } catch {
+    return "";
+  }
+}
+
 function fmtEv(ev) {
   if (ev === null || ev === undefined) return "-";
   const sign = ev > 0 ? "+" : "";
@@ -54,29 +75,43 @@ function esc(str) {
     .replace(/"/g, "&quot;");
 }
 
+async function fetchStaticSnapshot() {
+  const res = await fetch(`./data/snapshot.json?t=${Date.now()}`, { cache: "no-store" });
+  if (!res.ok) throw new Error("無法讀取雲端最新數據快照");
+  state.staticSnapshot = await res.json();
+  return state.staticSnapshot;
+}
+
 async function fetchMatches(refresh = false) {
   els.btnRefresh.disabled = true;
   els.btnRefresh.textContent = "更新中...";
   try {
-    const res = await fetch(`/api/matches?refresh=${refresh ? "true" : "false"}`);
-    const data = await res.json();
+    let data;
+    if (IS_LOCAL_API) {
+      const res = await fetch(`/api/matches?refresh=${refresh ? "true" : "false"}`);
+      data = await res.json();
+    } else {
+      data = await fetchStaticSnapshot();
+    }
+
     state.matches = data.matches || [];
     state.leagues = data.leagues || [];
 
     const mInfo = data.model || {};
     const histCount = mInfo.total_historical_matches || 0;
     const hcAcc = mInfo.high_consensus_accuracy_1x2 ? ` · 高共識驗證命中 ${mInfo.high_consensus_accuracy_1x2}%` : "";
-    const updTime = data.fetched_at ? new Date(data.fetched_at * 1000).toLocaleTimeString("zh-HK", { hour12: false }) : "";
-    els.statusLine.textContent = `馬會 7 玩法即時連線 · ${data.total} 場球賽 · 4 模型集成學習 ${histCount.toLocaleString()} 場賽果${hcAcc}（更新：${updTime}）`;
+    const updTime = fmtHktTime(data.fetched_at);
+    const modeTag = IS_LOCAL_API ? "即時連線" : "雲端自動同步（每 30 分鐘）";
+    els.statusLine.textContent = `7 玩法${modeTag} · ${data.total} 場球賽 · 4 模型集成學習 ${histCount.toLocaleString()} 場賽果${hcAcc}（更新：${updTime} HKT）`;
 
     renderLeaguePills();
     renderMatchList();
   } catch (err) {
-    els.statusLine.textContent = "連線失敗，請檢查伺服器狀態";
-    els.matchList.innerHTML = `<div class="loading-box">讀取馬會球賽失敗：${esc(err.message)}</div>`;
+    els.statusLine.textContent = "載入數據失敗，請稍後重試";
+    els.matchList.innerHTML = `<div class="loading-box">讀取球賽失敗：${esc(err.message)}</div>`;
   } finally {
     els.btnRefresh.disabled = false;
-    els.btnRefresh.textContent = "更新馬會賠率";
+    els.btnRefresh.textContent = IS_LOCAL_API ? "更新馬會賠率" : "重新載入最新數據";
   }
 }
 
@@ -116,7 +151,7 @@ function getFilteredMatches() {
 
 function renderMatchList() {
   const list = getFilteredMatches();
-  els.matchCountText.textContent = `顯示 ${list.length} / ${state.matches.length} 場馬會賽事`;
+  els.matchCountText.textContent = `顯示 ${list.length} / ${state.matches.length} 場賽事`;
 
   if (!list.length) {
     els.matchList.innerHTML = `<div class="loading-box">搵唔到符合條件嘅賽事</div>`;
@@ -165,10 +200,16 @@ async function showTopPicks() {
   state.activeView = "top_picks";
   state.selectedMatchId = null;
   renderMatchList();
-  els.contentPane.innerHTML = `<div class="loading-box">正在以 4 模型集成 ML 掃描全部馬會球賽...</div>`;
+  els.contentPane.innerHTML = `<div class="loading-box">正在以 4 模型集成 ML 掃描全部球賽...</div>`;
   try {
-    const res = await fetch("/api/top-picks?limit=8");
-    const data = await res.json();
+    let data;
+    if (IS_LOCAL_API) {
+      const res = await fetch("/api/top-picks?limit=8");
+      data = await res.json();
+    } else {
+      if (!state.staticSnapshot) await fetchStaticSnapshot();
+      data = state.staticSnapshot.top_picks || { picks: [], total_scanned: 0 };
+    }
     state.topPicks = data.picks || [];
 
     if (!state.topPicks.length) {
@@ -179,7 +220,7 @@ async function showTopPicks() {
     els.contentPane.innerHTML = `
       <div class="section-heading">
         <div>
-          <h2>今日精選高信心重心（共掃描 ${data.total_scanned} 場馬會賽事）</h2>
+          <h2>今日精選高信心重心（共掃描 ${data.total_scanned} 場賽事）</h2>
           <p>系統已用 4 個獨立 Machine Learning 模型交叉驗證，優先揀出模型高度一致、正值搏率（+EV）嘅場次。撳任何一張卡睇完整 7 玩法拆解。</p>
         </div>
         <button class="btn btn-emerald" id="inlineParlayBtn" type="button">睇智能過關組合 →</button>
@@ -232,8 +273,14 @@ async function showParlays() {
   els.contentPane.innerHTML = `<div class="loading-box">正在以 4 模型共識引擎篩選最穩陣嘅過關組合（2串1 / 3串1 / 4串1）...</div>`;
 
   try {
-    const res = await fetch("/api/parlays");
-    const data = await res.json();
+    let data;
+    if (IS_LOCAL_API) {
+      const res = await fetch("/api/parlays");
+      data = await res.json();
+    } else {
+      if (!state.staticSnapshot) await fetchStaticSnapshot();
+      data = state.staticSnapshot.parlays || { parlays: [], total_scanned: 0, stable_matches_found: 0 };
+    }
     const parlays = data.parlays || [];
 
     if (!parlays.length) {
@@ -322,13 +369,23 @@ async function selectMatch(matchId) {
   state.activeView = "match";
   state.selectedMatchId = matchId;
   renderMatchList();
-  els.contentPane.innerHTML = `<div class="loading-box">正在以 4 模型集成分析球賽數據、7 大玩法同馬會值搏率...</div>`;
+  els.contentPane.innerHTML = `<div class="loading-box">正在以 4 模型集成分析球賽數據、7 大玩法同各盤口值搏率...</div>`;
 
   try {
-    const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/analyze`);
-    if (!res.ok) throw new Error("無法分析呢場賽事");
-    const data = await res.json();
+    let data;
+    if (IS_LOCAL_API) {
+      const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/analyze`);
+      if (!res.ok) throw new Error("無法分析呢場賽事");
+      data = await res.json();
+    } else {
+      if (!state.staticSnapshot) await fetchStaticSnapshot();
+      data = state.staticSnapshot.analyses?.[matchId];
+      if (!data) throw new Error("搵唔到呢場賽事分析，請按右上角重新載入最新數據");
+    }
     renderMatchAnalysis(data);
+    if (window.innerWidth <= 1040) {
+      els.contentPane.scrollIntoView({ behavior: "smooth" });
+    }
   } catch (err) {
     els.contentPane.innerHTML = `<div class="loading-box">分析出錯：${esc(err.message)}</div>`;
   }
@@ -562,14 +619,14 @@ function renderMatchAnalysis(d) {
       </div>
     </div>
 
-    <!-- All 7 HKJC Markets Breakdown -->
+    <!-- All 7 Markets Breakdown -->
     <div class="markets-grid">
       <div class="card">
         <div class="card-title"><span>主客和 (HAD)</span>${d.markets.HAD.best ? `<span class="badge badge-green">心水：${esc(d.markets.HAD.best.selection)}</span>` : ""}</div>
         ${
           hadRows
             ? `<table class="market-table"><thead><tr><th>選項</th><th>馬會賠率</th><th>模型勝率</th><th>值搏率 EV</th></tr></thead><tbody>${hadRows}</tbody></table>`
-            : `<div style="font-size:13px;color:var(--text-muted)">馬會暫未開出主客和盤口</div>`
+            : `<div style="font-size:13px;color:var(--text-muted)">暫未開出主客和盤口</div>`
         }
       </div>
 
@@ -578,7 +635,7 @@ function renderMatchAnalysis(d) {
         ${
           hdcRows
             ? `<table class="market-table"><thead><tr><th>讓球選項</th><th>馬會賠率</th><th>贏盤率</th><th>值搏率 EV</th></tr></thead><tbody>${hdcRows}</tbody></table>`
-            : `<div style="font-size:13px;color:var(--text-muted)">馬會暫未開出讓球盤口</div>`
+            : `<div style="font-size:13px;color:var(--text-muted)">暫未開出讓球盤口</div>`
         }
       </div>
 
@@ -587,7 +644,7 @@ function renderMatchAnalysis(d) {
         ${
           hilRows
             ? `<table class="market-table"><thead><tr><th>球數線</th><th>馬會賠率</th><th>命中率</th><th>值搏率 EV</th></tr></thead><tbody>${hilRows}</tbody></table>`
-            : `<div style="font-size:13px;color:var(--text-muted)">馬會暫未開出大細盤口</div>`
+            : `<div style="font-size:13px;color:var(--text-muted)">暫未開出大細盤口</div>`
         }
       </div>
 
@@ -596,7 +653,7 @@ function renderMatchAnalysis(d) {
         ${
           chlRows
             ? `<table class="market-table"><thead><tr><th>角球線</th><th>馬會賠率</th><th>命中率</th><th>值搏率 EV</th></tr></thead><tbody>${chlRows}</tbody></table>`
-            : `<div style="font-size:13px;color:var(--text-muted)">馬會暫未開出角球大細盤口</div>`
+            : `<div style="font-size:13px;color:var(--text-muted)">暫未開出角球大細盤口</div>`
         }
       </div>
 
@@ -605,7 +662,7 @@ function renderMatchAnalysis(d) {
         ${
           fhaRows
             ? `<table class="market-table"><thead><tr><th>半場選項</th><th>馬會賠率</th><th>模型勝率</th><th>值搏率 EV</th></tr></thead><tbody>${fhaRows}</tbody></table>`
-            : `<div style="font-size:13px;color:var(--text-muted)">馬會暫未開出半場主客和盤口</div>`
+            : `<div style="font-size:13px;color:var(--text-muted)">暫未開出半場主客和盤口</div>`
         }
       </div>
 
