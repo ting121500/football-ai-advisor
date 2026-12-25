@@ -5,5 +5,7 @@ __pycache__/
 *.log
 .DS_Store
 data_cache/*.npz
+data_cache/*.gz
 data_cache/ml_ensemble_np_v1.*
 data_cache/fd_historical_matches.json
+data_cache/ml_ensemble_v3.json

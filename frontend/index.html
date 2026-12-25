@@ -2,29 +2,32 @@
 <html lang="zh-HK">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#080d1a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>足球 AI 心水分析 | Football AI Advisor</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body>
+<body data-mobile-pane="top_picks">
   <header class="topbar">
     <div class="topbar-left">
       <div class="logo-mark">AI</div>
-      <div>
+      <div class="brand-wrap">
         <h1 class="brand-title">足球 AI 心水分析</h1>
-        <p class="brand-sub" id="statusLine">正在連線馬會即時賽事同 4 模型 ML 數據庫...</p>
+        <p class="brand-sub" id="statusLine">正在連線即時賽事同 5 模型深度 ML 數據庫...</p>
       </div>
     </div>
     <div class="topbar-actions">
-      <button class="btn btn-gold" id="btnTopPicks" type="button">今日精選重心</button>
-      <button class="btn btn-emerald" id="btnParlays" type="button">智能過關組合</button>
-      <button class="btn btn-secondary" id="btnRefresh" type="button">更新馬會賠率</button>
+      <button class="btn btn-gold desktop-only" id="btnTopPicks" type="button">今日精選重心</button>
+      <button class="btn btn-emerald desktop-only" id="btnParlays" type="button">智能過關組合</button>
+      <button class="btn btn-secondary" id="btnRefresh" type="button">更新數據</button>
     </div>
   </header>
 
   <main class="layout">
-    <!-- Left Column: HKJC Match Picker -->
-    <aside class="sidebar">
+    <!-- Match Picker Sidebar (Full-screen tab on Mobile) -->
+    <aside class="sidebar" id="sidebarPane">
       <div class="sidebar-controls">
         <div class="search-wrap">
           <input
@@ -45,21 +48,37 @@
       </div>
 
       <div class="match-list" id="matchList">
-        <div class="loading-box">正在讀取香港賽馬會球賽資料...</div>
+        <div class="loading-box">正在讀取即時球賽資料...</div>
       </div>
     </aside>
 
-    <!-- Right Column: Analysis / Top Picks / Parlays -->
+    <!-- Main Analysis / Top Picks / Parlays Pane -->
     <section class="content" id="contentPane">
       <div class="loading-box" id="initialLoader">
-        正在以 4 模型集成 ML 掃描馬會全線賽事，揀選今日最高信心推介...
+        正在以 5 模型深度集成 ML 掃描全線賽事，揀選今日最高信心推介...
       </div>
     </section>
   </main>
 
   <footer class="footer-note">
-    資料來源：香港賽馬會 7 大即時盤口、3 季真實歷史賽事（含半場及角球數據）與即時聯賽積分榜。所有建議均由 4 模型機器學習集成與機率校準推算，足球賽果存在變數，請理性參考、量力而為。
+    資料來源：7 大即時盤口、6 季共 30,000+ 場真實歷史賽事與即時聯賽積分榜。所有建議均由 5 模型深度機器學習集成與機率校準推算，足球賽果存在變數，請理性參考、量力而為。
   </footer>
+
+  <!-- Mobile Bottom Navigation Bar (Visible on Phone/Tablet <= 960px) -->
+  <nav class="mobile-nav" id="mobileNav" aria-label="手機選單">
+    <button class="mnav-btn" data-tab="matches" type="button">
+      <span class="mnav-icon">⚽</span>
+      <span class="mnav-label">揀球賽</span>
+    </button>
+    <button class="mnav-btn active" data-tab="top_picks" type="button">
+      <span class="mnav-icon">⭐</span>
+      <span class="mnav-label">精選重心</span>
+    </button>
+    <button class="mnav-btn" data-tab="parlays" type="button">
+      <span class="mnav-icon">🎯</span>
+      <span class="mnav-label">智能過關</span>
+    </button>
+  </nav>
 
   <script src="/static/app.js"></script>
 </body>

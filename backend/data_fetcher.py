@@ -1,17 +1,20 @@
 """
-Data Fetcher for HKJC Football Advisor
-- Live HKJC Football Matches & Odds via HKJC GraphQL API (2 parallel batches):
+Data Fetcher v3 for Football AI Advisor
+- Live HKJC Football Matches & Odds via HKJC GraphQL API (2 parallel batches, 7 markets):
     Batch 1: HAD (主客和), HDC (讓球), HIL (入球大細), CRS (波膽)
     Batch 2: CHL (角球大細), HFT (半全場), FHA (半場主客和)
-- Historical match results, half-time scores, corners, shots, xG & odds from
-  football-data.co.uk (14 European leagues, 3 seasons: 2425, 2526, 2627 -> ~11,000+ matches)
-- Live league standings & team stats from ESPN Public Soccer API
+- Deep Historical Dataset from football-data.co.uk (~30,000+ completed matches):
+    - 19 European leagues across 6 full seasons (2122 -> 2627)
+    - 9 global extra leagues (JPN, USA, BRA, DNK, AUT, SWZ, SWE, NOR, POL)
+    - Includes FT/HT scores, corners, shots, xG, 1X2 odds & Over/Under 2.5 odds
+- Live league standings from ESPN Public Soccer API (18 leagues)
 """
 
 from __future__ import annotations
 
 import asyncio
 import csv
+import gzip
 import io
 import json
 import re
@@ -38,7 +41,6 @@ HKJC_HEADERS = {
     "Referer": "https://bet.hkjc.com/",
 }
 
-# Exact whitelisted GraphQL query used by HKJC football web client
 HKJC_MATCH_LIST_QUERY = """
 query matchList($startIndex: Int, $endIndex: Int,$startDate: String, $endDate: String, $matchIds: [String], $tournIds: [String], $fbOddsTypes: [FBOddsType]!, $fbOddsTypesM: [FBOddsType]!, $inplayOnly: Boolean, $featuredMatchesOnly: Boolean, $frontEndIds: [String], $earlySettlementOnly: Boolean, $showAllMatch: Boolean) {
     matches(startIndex: $startIndex,endIndex: $endIndex, startDate: $startDate, endDate: $endDate, matchIds: $matchIds, tournIds: $tournIds, fbOddsTypes: $fbOddsTypesM, inplayOnly: $inplayOnly, featuredMatchesOnly: $featuredMatchesOnly, frontEndIds: $frontEndIds, earlySettlementOnly: $earlySettlementOnly, showAllMatch: $showAllMatch) {
@@ -148,26 +150,21 @@ query matchList($startIndex: Int, $endIndex: Int,$startDate: String, $endDate: S
   }
 """
 
-# football-data.co.uk league codes & 3 seasons (~11,000+ real matches)
+# 19 European leagues x 6 seasons (2122 to 2627)
 FD_LEAGUES = [
-    "E0",   # English Premier League
-    "E1",   # English Championship
-    "E2",   # English League 1
-    "E3",   # English League 2
-    "SC0",  # Scottish Premiership
-    "D1",   # Bundesliga
-    "I1",   # Serie A
-    "SP1",  # La Liga
-    "F1",   # Ligue 1
-    "B1",   # Belgian First Division A
-    "N1",   # Eredivisie
-    "P1",   # Primeira Liga
-    "T1",   # Turkish Super Lig
-    "G1",   # Greek Super League
+    "E0", "E1", "E2", "E3",
+    "SC0", "SC1",
+    "D1", "D2",
+    "I1", "I2",
+    "SP1", "SP2",
+    "F1", "F2",
+    "B1", "N1", "P1", "T1", "G1",
 ]
-FD_SEASONS = ["2425", "2526", "2627"]
+FD_SEASONS = ["2122", "2223", "2324", "2425", "2526", "2627"]
 
-# ESPN public standings leagues
+# 9 additional global leagues from football-data.co.uk/new/
+FD_EXTRA_LEAGUES = ["JPN", "USA", "BRA", "DNK", "AUT", "SWZ", "SWE", "NOR", "POL"]
+
 ESPN_LEAGUES = {
     "EPL": "eng.1",
     "ED1": "eng.2",
@@ -189,7 +186,6 @@ ESPN_LEAGUES = {
     "MLS": "usa.1",
 }
 
-# Common HKJC -> canonical English team name aliases
 TEAM_ALIASES: Dict[str, str] = {
     "man utd": "manchester united",
     "man united": "manchester united",
@@ -329,7 +325,6 @@ TEAM_ALIASES: Dict[str, str] = {
 
 
 def normalize_team_name(name: str) -> str:
-    """Normalize team name for reliable cross-source matching."""
     if not name:
         return ""
     s = name.lower().strip()
@@ -347,7 +342,11 @@ def normalize_team_name(name: str) -> str:
     s = re.sub(r"\s+", " ", s).strip()
     if s in TEAM_ALIASES:
         return TEAM_ALIASES[s]
-    s_clean = re.sub(r"\b(fc|afc|sc|cf|ac|fk|sk|sv|vfl|vfb|tsv|rc|cd|ud|sd|ca|as|ss|us|kv|krc|rsc|kaa|kvc|rkc|vvv|pec|nac|nec)\b", "", s)
+    s_clean = re.sub(
+        r"\b(fc|afc|sc|cf|ac|fk|sk|sv|vfl|vfb|tsv|rc|cd|ud|sd|ca|as|ss|us|kv|krc|rsc|kaa|kvc|rkc|vvv|pec|nac|nec)\b",
+        "",
+        s,
+    )
     s_clean = re.sub(r"\s+", " ", s_clean).strip()
     if s_clean in TEAM_ALIASES:
         return TEAM_ALIASES[s_clean]
@@ -359,7 +358,6 @@ def normalize_team_name(name: str) -> str:
 
 
 def best_team_match(query_name: str, candidate_keys: List[str]) -> Optional[str]:
-    """Find the best matching canonical team key from candidate_keys."""
     norm = normalize_team_name(query_name)
     if not norm:
         return None
@@ -394,7 +392,6 @@ def _parse_float(val: Any) -> Optional[float]:
 
 
 def _parse_hkjc_pools(fo_pools: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Parse HKJC foPools into structured HAD, HDC, HIL, CRS, CHL, HFT, FHA dictionaries."""
     parsed: Dict[str, Any] = {
         "HAD": None,
         "HDC": [],
@@ -492,7 +489,7 @@ def _parse_hkjc_pools(fo_pools: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 class FootballDataHub:
-    """Centralized cache and fetcher for HKJC live odds, historical CSVs, and ESPN standings."""
+    """Centralized cache and fetcher for HKJC live odds, 6-season historical CSVs, and ESPN standings."""
 
     def __init__(self) -> None:
         self._hkjc_cache: List[Dict[str, Any]] = []
@@ -526,16 +523,10 @@ class FootballDataHub:
             "variables": {
                 "fbOddsTypes": odds_types,
                 "fbOddsTypesM": odds_types,
-                "startDate": None,
-                "endDate": None,
-                "tournIds": None,
-                "matchIds": None,
-                "featuredMatchesOnly": False,
-                "frontEndIds": None,
-                "earlySettlementOnly": False,
-                "showAllMatch": False,
-                "startIndex": None,
-                "endIndex": None,
+                "startDate": None, "endDate": None, "tournIds": None, "matchIds": None,
+                "featuredMatchesOnly": False, "frontEndIds": None,
+                "earlySettlementOnly": False, "showAllMatch": False,
+                "startIndex": None, "endIndex": None,
             },
             "query": HKJC_MATCH_LIST_QUERY,
         }
@@ -545,7 +536,6 @@ class FootballDataHub:
         return (body.get("data") or {}).get("matches") or []
 
     async def get_hkjc_matches(self, force: bool = False) -> Dict[str, Any]:
-        """Fetch live HKJC football matches across 7 markets using 2 parallel batches."""
         now = time.time()
         if not force and self._hkjc_cache and (now - self._hkjc_fetched_at) < self._hkjc_ttl:
             return {
@@ -637,26 +627,30 @@ class FootballDataHub:
                 "error": str(exc),
             }
 
-    async def load_historical_data(self, max_age_hours: float = 12.0) -> int:
-        """Download and parse 3 seasons of completed matches (with HT scores & corners)."""
-        cache_file = CACHE_DIR / "fd_historical_matches_v2.json"
+    async def load_historical_data(self, max_age_hours: float = 24.0) -> int:
+        """Download and cache 6 seasons across 19 European + 9 global leagues (~30,000+ matches)."""
+        cache_file = CACHE_DIR / "fd_historical_v3.json.gz"
         if cache_file.exists():
             age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
             if age_hours < max_age_hours:
                 try:
-                    with open(cache_file, "r", encoding="utf-8") as f:
+                    with gzip.open(cache_file, "rt", encoding="utf-8") as f:
                         self.historical_matches = json.load(f)
-                    if len(self.historical_matches) > 1000:
+                    if len(self.historical_matches) > 5000:
                         return len(self.historical_matches)
                 except Exception:
                     pass
 
+        sem = asyncio.Semaphore(16)
         tasks = []
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=22.0, follow_redirects=True) as client:
             for season in FD_SEASONS:
                 for league in FD_LEAGUES:
                     url = f"https://www.football-data.co.uk/mmz4281/{season}/{league}.csv"
-                    tasks.append(self._fetch_fd_csv(client, url, season, league))
+                    tasks.append(self._fetch_fd_csv(client, sem, url, season, league, extra=False))
+            for league in FD_EXTRA_LEAGUES:
+                url = f"https://www.football-data.co.uk/new/{league}.csv"
+                tasks.append(self._fetch_fd_csv(client, sem, url, "extra", league, extra=True))
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
         all_rows: List[Dict[str, Any]] = []
@@ -669,85 +663,122 @@ class FootballDataHub:
 
         if all_rows:
             try:
-                with open(cache_file, "w", encoding="utf-8") as f:
-                    json.dump(all_rows, f)
+                with gzip.open(cache_file, "wt", encoding="utf-8") as f:
+                    json.dump(all_rows, f, separators=(",", ":"))
             except Exception:
                 pass
         return len(all_rows)
 
     async def _fetch_fd_csv(
-        self, client: httpx.AsyncClient, url: str, season: str, league: str
+        self,
+        client: httpx.AsyncClient,
+        sem: asyncio.Semaphore,
+        url: str,
+        season: str,
+        league: str,
+        extra: bool = False,
     ) -> List[Dict[str, Any]]:
-        try:
-            r = await client.get(url)
-            if r.status_code != 200 or len(r.text) < 100:
+        async with sem:
+            try:
+                r = await client.get(url)
+                if r.status_code != 200 or len(r.text) < 100:
+                    return []
+                text = r.text.lstrip("\ufeff")
+                reader = csv.DictReader(io.StringIO(text))
+                rows: List[Dict[str, Any]] = []
+                for row in reader:
+                    home = (row.get("HomeTeam") or row.get("Home") or "").strip()
+                    away = (row.get("AwayTeam") or row.get("Away") or "").strip()
+                    fthg = _parse_float(row.get("FTHG") if "FTHG" in row else row.get("HG"))
+                    ftag = _parse_float(row.get("FTAG") if "FTAG" in row else row.get("AG"))
+                    date_str = (row.get("Date") or "").strip()
+                    if not home or not away or fthg is None or ftag is None or not date_str:
+                        continue
+
+                    parts = date_str.split("/")
+                    if len(parts) == 3:
+                        d, m, y = parts
+                        if len(y) == 2:
+                            y = "20" + y
+                        iso_date = f"{y}-{m.zfill(2)}-{d.zfill(2)}"
+                    else:
+                        iso_date = date_str
+
+                    # For extra global leagues, keep recent 5 years (2021-07-01 onwards)
+                    if extra and iso_date < "2021-07-01":
+                        continue
+
+                    oh = (
+                        _parse_float(row.get("PSH"))
+                        or _parse_float(row.get("B365H"))
+                        or _parse_float(row.get("AvgH"))
+                        or _parse_float(row.get("PH"))
+                    )
+                    od = (
+                        _parse_float(row.get("PSD"))
+                        or _parse_float(row.get("B365D"))
+                        or _parse_float(row.get("AvgD"))
+                        or _parse_float(row.get("PD"))
+                    )
+                    oa = (
+                        _parse_float(row.get("PSA"))
+                        or _parse_float(row.get("B365A"))
+                        or _parse_float(row.get("AvgA"))
+                        or _parse_float(row.get("PA"))
+                    )
+                    o_over = (
+                        _parse_float(row.get("P>2.5"))
+                        or _parse_float(row.get("B365>2.5"))
+                        or _parse_float(row.get("Avg>2.5"))
+                    )
+                    o_under = (
+                        _parse_float(row.get("P<2.5"))
+                        or _parse_float(row.get("B365<2.5"))
+                        or _parse_float(row.get("Avg<2.5"))
+                    )
+
+                    hthg = _parse_float(row.get("HTHG"))
+                    htag = _parse_float(row.get("HTAG"))
+                    hc = _parse_float(row.get("HC"))
+                    ac = _parse_float(row.get("AC"))
+                    hxg = _parse_float(row.get("HxG"))
+                    axg = _parse_float(row.get("AxG"))
+                    hst = _parse_float(row.get("HST"))
+                    ast = _parse_float(row.get("AST"))
+                    hs = _parse_float(row.get("HS"))
+                    as_ = _parse_float(row.get("AS"))
+
+                    rows.append({
+                        "season": season,
+                        "league": league,
+                        "iso_date": iso_date,
+                        "home": home,
+                        "away": away,
+                        "home_norm": normalize_team_name(home),
+                        "away_norm": normalize_team_name(away),
+                        "fthg": int(fthg),
+                        "ftag": int(ftag),
+                        "hthg": int(hthg) if hthg is not None else None,
+                        "htag": int(htag) if htag is not None else None,
+                        "hc": int(hc) if hc is not None else None,
+                        "ac": int(ac) if ac is not None else None,
+                        "hxg": hxg,
+                        "axg": axg,
+                        "hst": hst,
+                        "ast": ast,
+                        "hs": hs,
+                        "as": as_,
+                        "oh": oh,
+                        "od": od,
+                        "oa": oa,
+                        "oo": o_over,
+                        "ou": o_under,
+                    })
+                return rows
+            except Exception:
                 return []
-            text = r.text.lstrip("\ufeff")
-            reader = csv.DictReader(io.StringIO(text))
-            rows: List[Dict[str, Any]] = []
-            for row in reader:
-                home = (row.get("HomeTeam") or "").strip()
-                away = (row.get("AwayTeam") or "").strip()
-                fthg = _parse_float(row.get("FTHG"))
-                ftag = _parse_float(row.get("FTAG"))
-                date_str = (row.get("Date") or "").strip()
-                if not home or not away or fthg is None or ftag is None or not date_str:
-                    continue
-
-                parts = date_str.split("/")
-                if len(parts) == 3:
-                    d, m, y = parts
-                    if len(y) == 2:
-                        y = "20" + y
-                    iso_date = f"{y}-{m.zfill(2)}-{d.zfill(2)}"
-                else:
-                    iso_date = date_str
-
-                oh = _parse_float(row.get("PSH")) or _parse_float(row.get("B365H")) or _parse_float(row.get("AvgH"))
-                od = _parse_float(row.get("PSD")) or _parse_float(row.get("B365D")) or _parse_float(row.get("AvgD"))
-                oa = _parse_float(row.get("PSA")) or _parse_float(row.get("B365A")) or _parse_float(row.get("AvgA"))
-
-                hthg = _parse_float(row.get("HTHG"))
-                htag = _parse_float(row.get("HTAG"))
-                hc = _parse_float(row.get("HC"))
-                ac = _parse_float(row.get("AC"))
-                hxg = _parse_float(row.get("HxG"))
-                axg = _parse_float(row.get("AxG"))
-                hst = _parse_float(row.get("HST"))
-                ast = _parse_float(row.get("AST"))
-                hs = _parse_float(row.get("HS"))
-                as_ = _parse_float(row.get("AS"))
-
-                rows.append({
-                    "season": season,
-                    "league": league,
-                    "iso_date": iso_date,
-                    "home": home,
-                    "away": away,
-                    "home_norm": normalize_team_name(home),
-                    "away_norm": normalize_team_name(away),
-                    "fthg": int(fthg),
-                    "ftag": int(ftag),
-                    "hthg": int(hthg) if hthg is not None else None,
-                    "htag": int(htag) if htag is not None else None,
-                    "hc": int(hc) if hc is not None else None,
-                    "ac": int(ac) if ac is not None else None,
-                    "hxg": hxg,
-                    "axg": axg,
-                    "hst": hst,
-                    "ast": ast,
-                    "hs": hs,
-                    "as": as_,
-                    "oh": oh,
-                    "od": od,
-                    "oa": oa,
-                })
-            return rows
-        except Exception:
-            return []
 
     async def load_espn_standings(self, max_age_hours: float = 6.0) -> int:
-        """Fetch live league standings across major global leagues from ESPN public API."""
         cache_file = CACHE_DIR / "espn_standings.json"
         if cache_file.exists():
             age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
@@ -768,7 +799,6 @@ class FootballDataHub:
             ]
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Domestic leagues take priority over UEFA cup group tables
         cup_codes = {"UCL", "UEL"}
         for res in results:
             if isinstance(res, dict):
