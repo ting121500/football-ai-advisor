@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.log
+.DS_Store
+data_cache/ml_ensemble_np_v1.*
+data_cache/fd_historical_matches.json

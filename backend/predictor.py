@@ -1,0 +1,1837 @@
+"""
+Upgraded 4-Model Ensemble ML + Quantitative Football Prediction & Parlay Engine
+
+Features:
+1. 3-Season (~11,000+ real matches) Chronological Feature Engineering (zero leakage):
+   - Dynamic Elo, time-decayed Attack/Defense Poisson ratings, recent form, xG regression,
+     shots pressure, half-time scoring tempo, and real home/away corner rates
+2. Diverse 4-Model Pure NumPy/SciPy ML Ensemble (zero native DLL issues):
+   - Model 1: L2 Multinomial Softmax Logistic Regression (L-BFGS-B)
+   - Model 2: Non-Linear MLP Neural Network (tanh activation, L-BFGS-B)
+   - Model 3: Deep Non-Linear MLP Neural Network (ReLU/softplus activation, L-BFGS-B)
+   - Model 4: Gradient Boosted Decision Stumps/Trees (pure NumPy GBDT)
+3. Temperature Scaling Probability Calibration + Model Consensus Stability Filter
+4. Complete 7-Market HKJC Evaluation:
+   - HAD (主客和), HDC (讓球), HIL (入球大細), CRS (波膽)
+   - CHL (角球大細 - Negative Binomial + ML Corner Total Model)
+   - HFT (半全場 - Two-Stage Half-Time + Second-Half Goal Convolution calibrated to HT & FT ML)
+   - FHA (半場主客和 - Dedicated Half-Time ML Classifier)
+5. Smart Parlay Builder (過關組合提議):
+   - Safe 2x1 (穩陣 2串1), Balanced 3x1 (平衡精選 3串1), Value 3x1/4x1 (高值搏過關)
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections import defaultdict, deque
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy.optimize import minimize, minimize_scalar
+from scipy.stats import nbinom, poisson
+
+from .data_fetcher import CACHE_DIR, FootballDataHub, best_team_match
+
+MAX_GOALS = 8
+MAX_HALF_GOALS = 5
+MAX_CORNERS = 26
+MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v2.npz"
+MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v2.json"
+
+HFT_LABELS_CH = {
+    "H:H": "主主",
+    "H:D": "主和",
+    "H:A": "主客",
+    "D:H": "和主",
+    "D:D": "和和",
+    "D:A": "和客",
+    "A:H": "客主",
+    "A:D": "客和",
+    "A:A": "客客",
+}
+
+
+# ---------------------------------------------------------------------------
+# Pure NumPy/SciPy Machine Learning Models (Fast, Calibrated, Zero DLL issues)
+# ---------------------------------------------------------------------------
+
+def _softmax(z: np.ndarray) -> np.ndarray:
+    z_shift = z - np.max(z, axis=1, keepdims=True)
+    e = np.exp(z_shift)
+    return e / np.sum(e, axis=1, keepdims=True)
+
+
+def _log_loss_score(y_true: np.ndarray, probs: np.ndarray) -> float:
+    p = np.clip(probs, 1e-12, 1.0 - 1e-12)
+    return float(-np.mean(np.log(p[np.arange(len(y_true)), y_true])))
+
+
+def _brier_score(y_true: np.ndarray, probs: np.ndarray) -> float:
+    Y = np.zeros_like(probs)
+    Y[np.arange(len(y_true)), y_true] = 1.0
+    return float(np.mean(np.sum((probs - Y) ** 2, axis=1)))
+
+
+def _apply_temperature(probs: np.ndarray, temp: float) -> np.ndarray:
+    logits = np.log(np.clip(probs, 1e-12, 1.0)) / max(temp, 0.25)
+    return _softmax(logits)
+
+
+def _fit_temperature(y_val: np.ndarray, probs_val: np.ndarray) -> float:
+    def obj(t: float) -> float:
+        return _log_loss_score(y_val, _apply_temperature(probs_val, t))
+    res = minimize_scalar(obj, bounds=(0.6, 1.8), method="bounded")
+    return float(res.x)
+
+
+class StandardScalerNP:
+    def __init__(self, mean: Optional[np.ndarray] = None, std: Optional[np.ndarray] = None) -> None:
+        self.mean = mean
+        self.std = std
+
+    def fit_transform(self, X: np.ndarray) -> np.ndarray:
+        self.mean = np.mean(X, axis=0)
+        self.std = np.std(X, axis=0)
+        self.std = np.where(self.std < 1e-8, 1.0, self.std)
+        return (X - self.mean) / self.std
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        return (X - self.mean) / self.std
+
+
+class SoftmaxLogisticModel:
+    """L2-regularized Multinomial Logistic Regression via L-BFGS-B."""
+
+    def __init__(self, n_classes: int, l2: float = 6.0) -> None:
+        self.n_classes = n_classes
+        self.l2 = l2
+        self.W: Optional[np.ndarray] = None
+        self.b: Optional[np.ndarray] = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "SoftmaxLogisticModel":
+        n, d = X.shape
+        k = self.n_classes
+        Y = np.zeros((n, k), dtype=float)
+        Y[np.arange(n), y] = 1.0
+
+        def loss_and_grad(params: np.ndarray) -> Tuple[float, np.ndarray]:
+            W = params[: d * k].reshape(d, k)
+            b = params[d * k :]
+            P = _softmax(X @ W + b)
+            loss = -np.mean(np.sum(Y * np.log(np.clip(P, 1e-12, 1.0)), axis=1)) + 0.5 * (self.l2 / n) * np.sum(W * W)
+            diff = (P - Y) / n
+            gW = X.T @ diff + (self.l2 / n) * W
+            gb = np.sum(diff, axis=0)
+            return float(loss), np.concatenate([gW.ravel(), gb])
+
+        res = minimize(loss_and_grad, np.zeros(d * k + k), jac=True, method="L-BFGS-B", options={"maxiter": 240})
+        self.W = res.x[: d * k].reshape(d, k)
+        self.b = res.x[d * k :]
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        return _softmax(X @ self.W + self.b)
+
+
+class NeuralNetClassifier:
+    """Regularized MLP Classifier supporting 'tanh' or smooth 'softplus' (smooth ReLU) activations."""
+
+    def __init__(
+        self, n_classes: int, hidden: int = 14, l2: float = 14.0, activation: str = "tanh", seed: int = 42
+    ) -> None:
+        self.n_classes = n_classes
+        self.hidden = hidden
+        self.l2 = l2
+        self.activation = activation
+        self.seed = seed
+        self.W1: Optional[np.ndarray] = None
+        self.b1: Optional[np.ndarray] = None
+        self.W2: Optional[np.ndarray] = None
+        self.b2: Optional[np.ndarray] = None
+
+    def _unpack(self, params: np.ndarray, d: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        h, k = self.hidden, self.n_classes
+        i1 = d * h
+        i2 = i1 + h
+        i3 = i2 + h * k
+        return (
+            params[:i1].reshape(d, h),
+            params[i1:i2],
+            params[i2:i3].reshape(h, k),
+            params[i3:],
+        )
+
+    def _act(self, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        if self.activation == "softplus":
+            # Smooth ReLU: log(1 + exp(z)), derivative = sigmoid(z)
+            zc = np.clip(z, -20.0, 20.0)
+            a = np.log1p(np.exp(zc))
+            da = 1.0 / (1.0 + np.exp(-zc))
+            return a, da
+        a = np.tanh(z)
+        return a, 1.0 - a * a
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "NeuralNetClassifier":
+        n, d = X.shape
+        h, k = self.hidden, self.n_classes
+        Y = np.zeros((n, k), dtype=float)
+        Y[np.arange(n), y] = 1.0
+
+        rng = np.random.default_rng(self.seed)
+        p0 = np.concatenate([
+            rng.normal(0, 1.0 / math.sqrt(d), size=(d, h)).ravel(),
+            np.zeros(h),
+            rng.normal(0, 1.0 / math.sqrt(h), size=(h, k)).ravel(),
+            np.zeros(k),
+        ])
+
+        def loss_and_grad(params: np.ndarray) -> Tuple[float, np.ndarray]:
+            W1, b1, W2, b2 = self._unpack(params, d)
+            Z1 = X @ W1 + b1
+            H, dAct = self._act(Z1)
+            P = _softmax(H @ W2 + b2)
+            loss = (
+                -np.mean(np.sum(Y * np.log(np.clip(P, 1e-12, 1.0)), axis=1))
+                + 0.5 * (self.l2 / n) * (np.sum(W1 * W1) + np.sum(W2 * W2))
+            )
+            dZ2 = (P - Y) / n
+            gW2 = H.T @ dZ2 + (self.l2 / n) * W2
+            gb2 = np.sum(dZ2, axis=0)
+            dH = (dZ2 @ W2.T) * dAct
+            gW1 = X.T @ dH + (self.l2 / n) * W1
+            gb1 = np.sum(dH, axis=0)
+            return float(loss), np.concatenate([gW1.ravel(), gb1, gW2.ravel(), gb2])
+
+        res = minimize(loss_and_grad, p0, jac=True, method="L-BFGS-B", options={"maxiter": 220})
+        self.W1, self.b1, self.W2, self.b2 = self._unpack(res.x, d)
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        H, _ = self._act(X @ self.W1 + self.b1)
+        return _softmax(H @ self.W2 + self.b2)
+
+
+class GradientBoostedStumpsNP:
+    """Pure NumPy Multi-Class Gradient Boosted Decision Stumps (fast, quantile-binned, zero DLLs)."""
+
+    def __init__(self, n_classes: int, n_estimators: int = 55, lr: float = 0.08, n_bins: int = 10) -> None:
+        self.n_classes = n_classes
+        self.n_estimators = n_estimators
+        self.lr = lr
+        self.n_bins = n_bins
+        self.init_logits: Optional[np.ndarray] = None
+        # Stored as compact arrays for fast serialization: (n_estimators, n_classes)
+        self.feat_idx: Optional[np.ndarray] = None
+        self.thresh: Optional[np.ndarray] = None
+        self.left_val: Optional[np.ndarray] = None
+        self.right_val: Optional[np.ndarray] = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "GradientBoostedStumpsNP":
+        n, d = X.shape
+        k = self.n_classes
+        Y = np.zeros((n, k), dtype=float)
+        Y[np.arange(n), y] = 1.0
+
+        priors = np.clip(np.mean(Y, axis=0), 1e-4, 1.0 - 1e-4)
+        self.init_logits = np.log(priors)
+        F = np.tile(self.init_logits, (n, 1))
+
+        # Precompute candidate quantile thresholds per feature
+        qs = np.linspace(0.12, 0.88, self.n_bins)
+        cand_thresh = np.quantile(X, qs, axis=0)  # (n_bins, d)
+        # Precompute boolean masks: (d, n_bins, n)
+        masks = [X[:, j : j + 1] <= cand_thresh[:, j] for j in range(d)]  # list of (n, n_bins)
+
+        self.feat_idx = np.zeros((self.n_estimators, k), dtype=np.int32)
+        self.thresh = np.zeros((self.n_estimators, k), dtype=np.float64)
+        self.left_val = np.zeros((self.n_estimators, k), dtype=np.float64)
+        self.right_val = np.zeros((self.n_estimators, k), dtype=np.float64)
+
+        reg = 12.0  # L2 leaf regularization
+        for m in range(self.n_estimators):
+            P = _softmax(F)
+            R = Y - P  # negative gradient (n, k)
+            H = np.maximum(P * (1.0 - P), 1e-4)  # diagonal Hessian (n, k)
+
+            for c in range(k):
+                rc = R[:, c]
+                hc = H[:, c]
+                sum_r = float(np.sum(rc))
+                sum_h = float(np.sum(hc))
+
+                best_gain = -1.0
+                best_j = 0
+                best_th = 0.0
+                best_lv = 0.0
+                best_rv = 0.0
+
+                for j in range(d):
+                    M = masks[j]  # (n, n_bins)
+                    gl = rc @ M          # (n_bins,)
+                    hl = hc @ M          # (n_bins,)
+                    gr = sum_r - gl
+                    hr = sum_h - hl
+                    gains = (gl * gl) / (hl + reg) + (gr * gr) / (hr + reg)
+                    b = int(np.argmax(gains))
+                    if gains[b] > best_gain:
+                        best_gain = float(gains[b])
+                        best_j = j
+                        best_th = float(cand_thresh[b, j])
+                        best_lv = float(gl[b] / (hl[b] + reg))
+                        best_rv = float(gr[b] / (hr[b] + reg))
+
+                self.feat_idx[m, c] = best_j
+                self.thresh[m, c] = best_th
+                self.left_val[m, c] = best_lv
+                self.right_val[m, c] = best_rv
+
+                pred = np.where(X[:, best_j] <= best_th, best_lv, best_rv)
+                F[:, c] += self.lr * pred
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        n = X.shape[0]
+        F = np.tile(self.init_logits, (n, 1))
+        for m in range(self.n_estimators):
+            for c in range(self.n_classes):
+                j = self.feat_idx[m, c]
+                pred = np.where(X[:, j] <= self.thresh[m, c], self.left_val[m, c], self.right_val[m, c])
+                F[:, c] += self.lr * pred
+        return _softmax(F)
+
+
+class RidgeRegressorNP:
+    """Closed-form L2 Ridge Regression for continuous targets (e.g. total corners)."""
+
+    def __init__(self, l2: float = 20.0) -> None:
+        self.l2 = l2
+        self.w: Optional[np.ndarray] = None
+        self.b: float = 0.0
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "RidgeRegressorNP":
+        self.b = float(np.mean(y))
+        yc = y - self.b
+        d = X.shape[1]
+        A = X.T @ X + self.l2 * np.eye(d)
+        self.w = np.linalg.solve(A, X.T @ yc)
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return X @ self.w + self.b
+
+
+# ---------------------------------------------------------------------------
+# Odds Devigging, Dixon-Coles, Corners & Market Math Helpers
+# ---------------------------------------------------------------------------
+
+def devig_odds(odds_list: List[float]) -> List[float]:
+    """Power-method overround removal."""
+    raw = np.array([1.0 / o for o in odds_list], dtype=float)
+    total = float(np.sum(raw))
+    if total <= 1.0:
+        return (raw / total).tolist()
+    lo, hi = 1.0, 5.0
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if float(np.sum(raw ** mid)) > 1.0:
+            lo = mid
+        else:
+            hi = mid
+    k = 0.5 * (lo + hi)
+    probs = raw ** k
+    probs /= np.sum(probs)
+    return probs.tolist()
+
+
+def parse_line_condition(cond: str) -> List[float]:
+    if not cond:
+        return []
+    vals: List[float] = []
+    for p in cond.split("/"):
+        p = p.strip()
+        if p:
+            try:
+                vals.append(float(p))
+            except ValueError:
+                pass
+    return vals
+
+
+def dixon_coles_matrix(lam_h: float, lam_a: float, rho: float = -0.08, max_g: int = MAX_GOALS) -> np.ndarray:
+    lam_h = float(np.clip(lam_h, 0.15, 4.80))
+    lam_a = float(np.clip(lam_a, 0.15, 4.80))
+    g = np.arange(max_g + 1)
+    mat = np.outer(poisson.pmf(g, lam_h), poisson.pmf(g, lam_a))
+
+    max_rho = min(0.15, 0.9 / max(lam_h * lam_a, 1e-6))
+    min_rho = max(-0.15, -0.9 / max(lam_h, lam_a, 1e-6))
+    r = float(np.clip(rho, min_rho, max_rho))
+
+    mat[0, 0] *= max(0.05, 1.0 - lam_h * lam_a * r)
+    mat[0, 1] *= max(0.05, 1.0 + lam_h * r)
+    mat[1, 0] *= max(0.05, 1.0 + lam_a * r)
+    mat[1, 1] *= max(0.05, 1.0 - r)
+    mat = np.clip(mat, 1e-9, None)
+    mat /= np.sum(mat)
+    return mat
+
+
+def fit_lambdas_from_market(
+    p_h: Optional[float],
+    p_d: Optional[float],
+    p_a: Optional[float],
+    hil_line: Optional[float] = None,
+    p_over: Optional[float] = None,
+) -> Tuple[float, float]:
+    def loss(params: np.ndarray) -> float:
+        lh, la = params
+        if lh < 0.25 or la < 0.25 or lh > 4.5 or la > 4.5:
+            return 1e6
+        mat = dixon_coles_matrix(lh, la)
+        err = 0.0
+        if p_h is not None and p_d is not None and p_a is not None:
+            mh = float(np.sum(np.tril(mat, k=-1)))
+            md = float(np.sum(np.diag(mat)))
+            ma = float(np.sum(np.triu(mat, k=1)))
+            err += 2.0 * ((mh - p_h) ** 2 + (md - p_d) ** 2 + (ma - p_a) ** 2)
+        if hil_line is not None and p_over is not None:
+            tot_idx = np.add.outer(np.arange(MAX_GOALS + 1), np.arange(MAX_GOALS + 1))
+            mo = float(np.sum(mat[tot_idx > hil_line])) + 0.5 * float(np.sum(mat[tot_idx == hil_line]))
+            err += 1.5 * ((mo - p_over) ** 2)
+        return err
+
+    res = minimize(loss, x0=np.array([1.45, 1.15]), method="Nelder-Mead", options={"maxiter": 180})
+    return float(np.clip(res.x[0], 0.30, 4.20)), float(np.clip(res.x[1], 0.25, 4.00))
+
+
+def calibrate_matrix_to_probs(
+    mat: np.ndarray,
+    target_h: float,
+    target_d: float,
+    target_a: float,
+    target_over25: Optional[float] = None,
+) -> np.ndarray:
+    m = mat.copy().astype(float)
+    i_idx, j_idx = np.indices(m.shape)
+    mask_h = i_idx > j_idx
+    mask_d = i_idx == j_idx
+    mask_a = i_idx < j_idx
+    mask_o25 = (i_idx + j_idx) > 2.5
+    mask_u25 = ~mask_o25
+
+    for _ in range(12):
+        for mask, tgt in ((mask_h, target_h), (mask_d, target_d), (mask_a, target_a)):
+            cur = float(np.sum(m[mask]))
+            if cur > 1e-9 and tgt > 1e-6:
+                m[mask] *= tgt / cur
+        if target_over25 is not None:
+            cur_o = float(np.sum(m[mask_o25]))
+            cur_u = float(np.sum(m[mask_u25]))
+            if cur_o > 1e-9 and cur_u > 1e-9:
+                m[mask_o25] *= target_over25 / cur_o
+                m[mask_u25] *= (1.0 - target_over25) / cur_u
+        m /= np.sum(m)
+
+    for mask, tgt in ((mask_h, target_h), (mask_d, target_d), (mask_a, target_a)):
+        cur = float(np.sum(m[mask]))
+        if cur > 1e-9 and tgt > 1e-6:
+            m[mask] *= tgt / cur
+    m /= np.sum(m)
+    return m
+
+
+def evaluate_asian_handicap(mat: np.ndarray, cond: str, side: str, odds: float) -> Dict[str, float]:
+    lines = parse_line_condition(cond)
+    if not lines:
+        return {"win_prob": 0.0, "push_prob": 0.0, "lose_prob": 1.0, "eff_win_prob": 0.0, "ev": -100.0, "fair_odds": 99.0}
+
+    i_idx, j_idx = np.indices(mat.shape)
+    diff = (i_idx - j_idx) if side == "H" else (j_idx - i_idx)
+
+    total_win = total_push = total_lose = expected_return = 0.0
+    weight = 1.0 / len(lines)
+    for h in lines:
+        eff_h = h if side == "H" else -h
+        adj = diff + eff_h
+        pw = float(np.sum(mat[adj > 1e-9]))
+        pp = float(np.sum(mat[np.abs(adj) <= 1e-9]))
+        pl = float(np.sum(mat[adj < -1e-9]))
+        total_win += weight * pw
+        total_push += weight * pp
+        total_lose += weight * pl
+        expected_return += weight * (pw * odds + pp * 1.0)
+
+    ev = expected_return - 1.0
+    eff_win = total_win / max(1.0 - total_push, 1e-6)
+    return {
+        "win_prob": round(total_win * 100.0, 1),
+        "push_prob": round(total_push * 100.0, 1),
+        "lose_prob": round(total_lose * 100.0, 1),
+        "eff_win_prob": round(eff_win * 100.0, 1),
+        "ev": round(ev * 100.0, 1),
+        "fair_odds": round(1.0 / max(eff_win, 1e-4), 2),
+    }
+
+
+def evaluate_hilo_dist(pmf: np.ndarray, cond: str, side: str, odds: float) -> Dict[str, float]:
+    """Exact Over/Under evaluation on any discrete total-count PMF (goals or corners)."""
+    lines = parse_line_condition(cond)
+    if not lines:
+        return {"win_prob": 0.0, "push_prob": 0.0, "lose_prob": 1.0, "eff_win_prob": 0.0, "ev": -100.0, "fair_odds": 99.0}
+
+    counts = np.arange(len(pmf))
+    total_win = total_push = total_lose = expected_return = 0.0
+    weight = 1.0 / len(lines)
+    for t in lines:
+        adj = (counts - t) if side == "H" else (t - counts)
+        pw = float(np.sum(pmf[adj > 1e-9]))
+        pp = float(np.sum(pmf[np.abs(adj) <= 1e-9]))
+        pl = float(np.sum(pmf[adj < -1e-9]))
+        total_win += weight * pw
+        total_push += weight * pp
+        total_lose += weight * pl
+        expected_return += weight * (pw * odds + pp * 1.0)
+
+    ev = expected_return - 1.0
+    eff_win = total_win / max(1.0 - total_push, 1e-6)
+    return {
+        "win_prob": round(total_win * 100.0, 1),
+        "push_prob": round(total_push * 100.0, 1),
+        "lose_prob": round(total_lose * 100.0, 1),
+        "eff_win_prob": round(eff_win * 100.0, 1),
+        "ev": round(ev * 100.0, 1),
+        "fair_odds": round(1.0 / max(eff_win, 1e-4), 2),
+    }
+
+
+def corner_nbinom_pmf(mu: float, overdisp: float = 0.06) -> np.ndarray:
+    """Negative Binomial PMF for total match corners (captures real corner variance better than Poisson)."""
+    mu = float(np.clip(mu, 4.5, 17.5))
+    var = mu + overdisp * (mu ** 2)
+    p = mu / var
+    r = (mu * mu) / (var - mu)
+    ks = np.arange(MAX_CORNERS + 1)
+    pmf = nbinom.pmf(ks, r, p)
+    pmf = np.clip(pmf, 1e-9, None)
+    pmf /= np.sum(pmf)
+    return pmf
+
+
+def infer_corner_mean_from_line(line_val: float, p_over: float) -> float:
+    """Back-solve expected total corners matching HKJC main CHL line."""
+    def obj(mu: float) -> float:
+        pmf = corner_nbinom_pmf(mu)
+        ks = np.arange(len(pmf))
+        po = float(np.sum(pmf[ks > line_val])) + 0.5 * float(np.sum(pmf[ks == line_val]))
+        return (po - p_over) ** 2
+    res = minimize_scalar(obj, bounds=(5.5, 16.5), method="bounded")
+    return float(res.x)
+
+
+def compute_hft_matrix(
+    lam_h: float,
+    lam_a: float,
+    ht_probs: Tuple[float, float, float],
+    ft_probs: Tuple[float, float, float],
+    ht_share: float = 0.43,
+) -> Dict[str, float]:
+    """
+    Two-stage goal convolution: First-Half (h1, a1) + Second-Half (h2, a2) -> Full-Time (h1+h2, a1+a2).
+    Calibrated via iterative proportional fitting to match BOTH Half-Time 1X2 and Full-Time 1X2 ensembles!
+    """
+    m1 = dixon_coles_matrix(lam_h * ht_share, lam_a * ht_share, rho=-0.05, max_g=MAX_HALF_GOALS)
+    # Calibrate 1H matrix to match trained Half-Time ML ensemble
+    m1 = calibrate_matrix_to_probs(m1, ht_probs[0], ht_probs[1], ht_probs[2])
+    m2 = dixon_coles_matrix(lam_h * (1.0 - ht_share), lam_a * (1.0 - ht_share), rho=-0.04, max_g=MAX_HALF_GOALS)
+
+    # Accumulate 3x3 HFT table [ht_idx, ft_idx] where 0=H, 1=D, 2=A
+    joint = np.zeros((3, 3), dtype=float)
+    for h1 in range(MAX_HALF_GOALS + 1):
+        for a1 in range(MAX_HALF_GOALS + 1):
+            p1 = m1[h1, a1]
+            if p1 < 1e-8:
+                continue
+            ht_i = 0 if h1 > a1 else (1 if h1 == a1 else 2)
+            for h2 in range(MAX_HALF_GOALS + 1):
+                for a2 in range(MAX_HALF_GOALS + 1):
+                    p2 = m2[h2, a2]
+                    if p2 < 1e-8:
+                        continue
+                    ft_h, ft_a = h1 + h2, a1 + a2
+                    ft_i = 0 if ft_h > ft_a else (1 if ft_h == ft_a else 2)
+                    joint[ht_i, ft_i] += p1 * p2
+
+    joint = np.clip(joint, 1e-6, None)
+    joint /= np.sum(joint)
+
+    # IPF raking so row sums == ht_probs and col sums == ft_probs
+    ht_t = np.array(ht_probs, dtype=float)
+    ft_t = np.array(ft_probs, dtype=float)
+    for _ in range(15):
+        row_s = np.sum(joint, axis=1, keepdims=True)
+        joint *= ht_t[:, None] / np.maximum(row_s, 1e-9)
+        col_s = np.sum(joint, axis=0, keepdims=True)
+        joint *= ft_t[None, :] / np.maximum(col_s, 1e-9)
+    joint /= np.sum(joint)
+
+    codes = ["H", "D", "A"]
+    out: Dict[str, float] = {}
+    for i, hc in enumerate(codes):
+        for j, fc in enumerate(codes):
+            out[f"{hc}:{fc}"] = float(joint[i, j])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Chronological Team Rating State (Goals, xG, Half-Time, Corners, Form)
+# ---------------------------------------------------------------------------
+
+class TeamRatingState:
+    def __init__(self) -> None:
+        self.elo: Dict[str, float] = defaultdict(lambda: 1500.0)
+        self.att_home: Dict[str, float] = defaultdict(lambda: 1.40)
+        self.def_home: Dict[str, float] = defaultdict(lambda: 1.10)
+        self.att_away: Dict[str, float] = defaultdict(lambda: 1.15)
+        self.def_away: Dict[str, float] = defaultdict(lambda: 1.35)
+        # Half-time & corner exponentially weighted averages
+        self.ht_att_home: Dict[str, float] = defaultdict(lambda: 0.62)
+        self.ht_def_home: Dict[str, float] = defaultdict(lambda: 0.48)
+        self.ht_att_away: Dict[str, float] = defaultdict(lambda: 0.48)
+        self.ht_def_away: Dict[str, float] = defaultdict(lambda: 0.60)
+        self.corn_for_home: Dict[str, float] = defaultdict(lambda: 5.4)
+        self.corn_ag_home: Dict[str, float] = defaultdict(lambda: 4.4)
+        self.corn_for_away: Dict[str, float] = defaultdict(lambda: 4.4)
+        self.corn_ag_away: Dict[str, float] = defaultdict(lambda: 5.4)
+        self.shots_for: Dict[str, float] = defaultdict(lambda: 12.0)
+
+        self.recent: Dict[str, deque] = defaultdict(lambda: deque(maxlen=10))
+        self.home_recent: Dict[str, deque] = defaultdict(lambda: deque(maxlen=6))
+        self.away_recent: Dict[str, deque] = defaultdict(lambda: deque(maxlen=6))
+        self.matches_played: Dict[str, int] = defaultdict(int)
+        self.corner_matches: Dict[str, int] = defaultdict(int)
+        self.h2h: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+
+    def _recent_stats(self, dq: deque, n: int = 5) -> Dict[str, float]:
+        items = list(dq)[-n:]
+        if not items:
+            return {
+                "ppg": 1.35, "gf": 1.30, "ga": 1.30, "xgf": 1.30, "xga": 1.30,
+                "sot_diff": 0.0, "over25": 0.50, "ht_ppg": 1.25, "corn_tot": 9.8,
+            }
+        cnt = len(items)
+        return {
+            "ppg": sum(x["pts"] for x in items) / cnt,
+            "gf": sum(x["gf"] for x in items) / cnt,
+            "ga": sum(x["ga"] for x in items) / cnt,
+            "xgf": sum(x["xgf"] for x in items) / cnt,
+            "xga": sum(x["xga"] for x in items) / cnt,
+            "sot_diff": sum(x["sot_diff"] for x in items) / cnt,
+            "over25": sum(1.0 for x in items if (x["gf"] + x["ga"]) >= 3) / cnt,
+            "ht_ppg": sum(x["ht_pts"] for x in items) / cnt,
+            "corn_tot": sum(x["corn_tot"] for x in items) / cnt,
+        }
+
+    def build_features(
+        self,
+        h_key: str,
+        a_key: str,
+        oh: Optional[float] = None,
+        od: Optional[float] = None,
+        oa: Optional[float] = None,
+    ) -> np.ndarray:
+        """Build 22-dim rich feature vector for 1X2, O/U, Half-Time, and Corner ML models."""
+        h5 = self._recent_stats(self.recent[h_key], 5)
+        a5 = self._recent_stats(self.recent[a_key], 5)
+        h10 = self._recent_stats(self.recent[h_key], 10)
+        a10 = self._recent_stats(self.recent[a_key], 10)
+        hh = self._recent_stats(self.home_recent[h_key], 5)
+        aa = self._recent_stats(self.away_recent[a_key], 5)
+
+        elo_diff = (self.elo[h_key] - self.elo[a_key]) / 100.0
+        exp_hg = 0.5 * (self.att_home[h_key] + self.def_away[a_key])
+        exp_ag = 0.5 * (self.att_away[a_key] + self.def_home[h_key])
+        exp_ht_h = 0.5 * (self.ht_att_home[h_key] + self.ht_def_away[a_key])
+        exp_ht_a = 0.5 * (self.ht_att_away[a_key] + self.ht_def_home[h_key])
+        exp_corn_h = 0.5 * (self.corn_for_home[h_key] + self.corn_ag_away[a_key])
+        exp_corn_a = 0.5 * (self.corn_for_away[a_key] + self.corn_ag_home[h_key])
+
+        # xG over/under-performance (regression to mean signal)
+        xg_luck_diff = (h5["gf"] - h5["xgf"]) - (a5["gf"] - a5["xgf"])
+
+        if oh and od and oa and oh > 1.0 and od > 1.0 and oa > 1.0:
+            mp_h, mp_d, mp_a = devig_odds([oh, od, oa])
+        else:
+            we = 1.0 / (1.0 + 10.0 ** (-(self.elo[h_key] + 55.0 - self.elo[a_key]) / 400.0))
+            mp_d = 0.26 * (1.0 - abs(2 * we - 1.0) * 0.5)
+            mp_h = we * (1.0 - mp_d)
+            mp_a = (1.0 - we) * (1.0 - mp_d)
+
+        return np.array([
+            elo_diff,
+            h5["ppg"] - a5["ppg"],
+            h10["ppg"] - a10["ppg"],
+            hh["ppg"] - aa["ppg"],
+            h5["gf"] - a5["gf"],
+            h5["ga"] - a5["ga"],
+            h5["xgf"] - a5["xgf"],
+            h5["xga"] - a5["xga"],
+            xg_luck_diff,
+            h5["sot_diff"] - a5["sot_diff"],
+            exp_hg,
+            exp_ag,
+            exp_hg + exp_ag,
+            0.5 * (h5["over25"] + a5["over25"]),
+            h5["ht_ppg"] - a5["ht_ppg"],
+            exp_ht_h - exp_ht_a,
+            exp_corn_h + exp_corn_a,
+            0.5 * (h5["corn_tot"] + a5["corn_tot"]),
+            self.shots_for[h_key] + self.shots_for[a_key],
+            mp_h,
+            mp_d,
+            mp_a,
+        ], dtype=float)
+
+    def update(self, match: Dict[str, Any]) -> None:
+        h = match["home_norm"]
+        a = match["away_norm"]
+        hg = match["fthg"]
+        ag = match["ftag"]
+        hthg = match.get("hthg")
+        htag = match.get("htag")
+        hc = match.get("hc")
+        ac = match.get("ac")
+        hs = match.get("hs")
+        as_ = match.get("as")
+
+        hxg = match.get("hxg")
+        axg = match.get("axg")
+        hst = match.get("hst")
+        ast = match.get("ast")
+        eff_hg = 0.55 * hg + 0.45 * hxg if hxg is not None else (
+            0.70 * hg + 0.30 * (hst * 0.32) if hst is not None else float(hg)
+        )
+        eff_ag = 0.55 * ag + 0.45 * axg if axg is not None else (
+            0.70 * ag + 0.30 * (ast * 0.32) if ast is not None else float(ag)
+        )
+
+        alpha = 0.14
+        self.att_home[h] = (1 - alpha) * self.att_home[h] + alpha * eff_hg
+        self.def_home[h] = (1 - alpha) * self.def_home[h] + alpha * eff_ag
+        self.att_away[a] = (1 - alpha) * self.att_away[a] + alpha * eff_ag
+        self.def_away[a] = (1 - alpha) * self.def_away[a] + alpha * eff_hg
+
+        if hthg is not None and htag is not None:
+            self.ht_att_home[h] = (1 - alpha) * self.ht_att_home[h] + alpha * hthg
+            self.ht_def_home[h] = (1 - alpha) * self.ht_def_home[h] + alpha * htag
+            self.ht_att_away[a] = (1 - alpha) * self.ht_att_away[a] + alpha * htag
+            self.ht_def_away[a] = (1 - alpha) * self.ht_def_away[a] + alpha * hthg
+
+        if hc is not None and ac is not None:
+            ac_alpha = 0.16
+            self.corn_for_home[h] = (1 - ac_alpha) * self.corn_for_home[h] + ac_alpha * hc
+            self.corn_ag_home[h] = (1 - ac_alpha) * self.corn_ag_home[h] + ac_alpha * ac
+            self.corn_for_away[a] = (1 - ac_alpha) * self.corn_for_away[a] + ac_alpha * ac
+            self.corn_ag_away[a] = (1 - ac_alpha) * self.corn_ag_away[a] + ac_alpha * hc
+            self.corner_matches[h] += 1
+            self.corner_matches[a] += 1
+
+        if hs is not None and as_ is not None:
+            self.shots_for[h] = 0.85 * self.shots_for[h] + 0.15 * hs
+            self.shots_for[a] = 0.85 * self.shots_for[a] + 0.15 * as_
+
+        exp_h = 1.0 / (1.0 + 10.0 ** (-(self.elo[h] + 55.0 - self.elo[a]) / 400.0))
+        act_h = 1.0 if hg > ag else (0.5 if hg == ag else 0.0)
+        gd = abs(hg - ag)
+        k_mult = 1.0 if gd <= 1 else (1.4 if gd == 2 else 1.75)
+        delta = 22.0 * k_mult * (act_h - exp_h)
+        self.elo[h] += delta
+        self.elo[a] -= delta
+
+        pts_h = 3 if hg > ag else (1 if hg == ag else 0)
+        pts_a = 3 if ag > hg else (1 if hg == ag else 0)
+        ht_pts_h = (3 if hthg > htag else (1 if hthg == htag else 0)) if (hthg is not None and htag is not None) else 1
+        ht_pts_a = (3 if htag > hthg else (1 if hthg == htag else 0)) if (hthg is not None and htag is not None) else 1
+        corn_tot = float(hc + ac) if (hc is not None and ac is not None) else 9.8
+        sot_diff_h = (hst - ast) if (hst is not None and ast is not None) else (hg - ag) * 2.0
+
+        rec_h = {
+            "date": match["iso_date"], "opponent": match["away"], "venue": "H",
+            "gf": hg, "ga": ag, "xgf": hxg if hxg is not None else eff_hg,
+            "xga": axg if axg is not None else eff_ag, "sot_diff": sot_diff_h,
+            "pts": pts_h, "ht_pts": ht_pts_h, "corn_tot": corn_tot,
+            "res": "W" if hg > ag else ("D" if hg == ag else "L"),
+        }
+        rec_a = {
+            "date": match["iso_date"], "opponent": match["home"], "venue": "A",
+            "gf": ag, "ga": hg, "xgf": axg if axg is not None else eff_ag,
+            "xga": hxg if hxg is not None else eff_hg, "sot_diff": -sot_diff_h,
+            "pts": pts_a, "ht_pts": ht_pts_a, "corn_tot": corn_tot,
+            "res": "W" if ag > hg else ("D" if hg == ag else "L"),
+        }
+        self.recent[h].append(rec_h)
+        self.recent[a].append(rec_a)
+        self.home_recent[h].append(rec_h)
+        self.away_recent[a].append(rec_a)
+        self.matches_played[h] += 1
+        self.matches_played[a] += 1
+
+        pair = tuple(sorted([h, a]))
+        self.h2h[pair].append({
+            "date": match["iso_date"], "home": match["home"], "away": match["away"],
+            "fthg": hg, "ftag": ag,
+        })
+
+
+# ---------------------------------------------------------------------------
+# Main Upgraded Predictor + Parlay Engine
+# ---------------------------------------------------------------------------
+
+class FootballPredictorEngine:
+    def __init__(self, hub: FootballDataHub) -> None:
+        self.hub = hub
+        self.state = TeamRatingState()
+        self.scaler: Optional[StandardScalerNP] = None
+
+        # 4-Model 1X2 Ensemble + Calibration Temperature
+        self.m1_lr: Optional[SoftmaxLogisticModel] = None
+        self.m2_mlp_tanh: Optional[NeuralNetClassifier] = None
+        self.m3_mlp_sp: Optional[NeuralNetClassifier] = None
+        self.m4_gbdt: Optional[GradientBoostedStumpsNP] = None
+        self.temp_1x2: float = 1.0
+
+        # 3-Model Over/Under 2.5 Ensemble
+        self.ou_lr: Optional[SoftmaxLogisticModel] = None
+        self.ou_mlp: Optional[NeuralNetClassifier] = None
+        self.ou_gbdt: Optional[GradientBoostedStumpsNP] = None
+        self.temp_ou: float = 1.0
+
+        # Dedicated Half-Time 1X2 (FHA) Ensemble
+        self.ht_lr: Optional[SoftmaxLogisticModel] = None
+        self.ht_mlp: Optional[NeuralNetClassifier] = None
+        self.temp_ht: float = 1.0
+
+        # Dedicated Corner Total ML Regressor
+        self.corn_reg: Optional[RidgeRegressorNP] = None
+
+        self.metrics: Dict[str, Any] = {}
+        self._ready = False
+
+    def train_or_load(self) -> Dict[str, Any]:
+        matches = self.hub.historical_matches
+        if not matches:
+            self._ready = True
+            self.metrics = {"training_matches": 0, "status": "odds_only"}
+            return self.metrics
+
+        state = TeamRatingState()
+        X_rows: List[np.ndarray] = []
+        y_1x2: List[int] = []
+        y_ou: List[int] = []
+        X_ht: List[np.ndarray] = []
+        y_ht: List[int] = []
+        X_corn: List[np.ndarray] = []
+        y_corn: List[float] = []
+
+        for m in matches:
+            h, a = m["home_norm"], m["away_norm"]
+            if state.matches_played[h] >= 4 and state.matches_played[a] >= 4:
+                feats = state.build_features(h, a, m.get("oh"), m.get("od"), m.get("oa"))
+                X_rows.append(feats)
+                hg, ag = m["fthg"], m["ftag"]
+                y_1x2.append(0 if hg > ag else (1 if hg == ag else 2))
+                y_ou.append(1 if (hg + ag) >= 3 else 0)
+
+                if m.get("hthg") is not None and m.get("htag") is not None:
+                    hthg, htag = m["hthg"], m["htag"]
+                    X_ht.append(feats)
+                    y_ht.append(0 if hthg > htag else (1 if hthg == htag else 2))
+
+                if m.get("hc") is not None and m.get("ac") is not None and state.corner_matches[h] >= 3 and state.corner_matches[a] >= 3:
+                    X_corn.append(feats)
+                    y_corn.append(float(m["hc"] + m["ac"]))
+            state.update(m)
+
+        self.state = state
+        n_samples = len(X_rows)
+
+        # Load cached v2 models if exact match
+        if MODEL_CACHE_PATH.exists() and MODEL_META_PATH.exists():
+            try:
+                with open(MODEL_META_PATH, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                if meta.get("n_samples") == n_samples and n_samples > 300:
+                    self._load_weights(np.load(MODEL_CACHE_PATH), meta)
+                    self._ready = True
+                    return self.metrics
+            except Exception:
+                pass
+
+        if n_samples < 300:
+            self._ready = True
+            self.metrics = {"training_matches": n_samples, "status": "insufficient_history"}
+            return self.metrics
+
+        X = np.vstack(X_rows)
+        y1 = np.array(y_1x2, dtype=int)
+        yo = np.array(y_ou, dtype=int)
+
+        # Chronological 80/20 out-of-sample validation split (zero leakage)
+        split = int(n_samples * 0.80)
+        sc_val = StandardScalerNP()
+        X_tr = sc_val.fit_transform(X[:split])
+        X_val = sc_val.transform(X[split:])
+        y1_tr, y1_val = y1[:split], y1[split:]
+        yo_tr, yo_val = yo[:split], yo[split:]
+
+        # Fit 4 diverse models on training split & evaluate out-of-sample
+        v_m1 = SoftmaxLogisticModel(3, l2=8.0).fit(X_tr, y1_tr)
+        v_m2 = NeuralNetClassifier(3, hidden=14, l2=16.0, activation="tanh", seed=42).fit(X_tr, y1_tr)
+        v_m3 = NeuralNetClassifier(3, hidden=18, l2=20.0, activation="softplus", seed=108).fit(X_tr, y1_tr)
+        v_m4 = GradientBoostedStumpsNP(3, n_estimators=55, lr=0.08).fit(X_tr, y1_tr)
+
+        raw_val_1x2 = (
+            0.35 * v_m1.predict_proba(X_val)
+            + 0.25 * v_m2.predict_proba(X_val)
+            + 0.20 * v_m3.predict_proba(X_val)
+            + 0.20 * v_m4.predict_proba(X_val)
+        )
+        self.temp_1x2 = _fit_temperature(y1_val, raw_val_1x2)
+        cal_val_1x2 = _apply_temperature(raw_val_1x2, self.temp_1x2)
+        acc_1x2 = float(np.mean(np.argmax(cal_val_1x2, axis=1) == y1_val))
+        ll_1x2 = _log_loss_score(y1_val, cal_val_1x2)
+        brier_1x2 = _brier_score(y1_val, cal_val_1x2)
+
+        # High-consensus subset accuracy (demonstrates stability of 4-model consensus!)
+        preds_each = np.stack([
+            np.argmax(v_m1.predict_proba(X_val), axis=1),
+            np.argmax(v_m2.predict_proba(X_val), axis=1),
+            np.argmax(v_m3.predict_proba(X_val), axis=1),
+            np.argmax(v_m4.predict_proba(X_val), axis=1),
+        ], axis=0)
+        unanimous_mask = (
+            (preds_each[0] == preds_each[1])
+            & (preds_each[1] == preds_each[2])
+            & (preds_each[2] == preds_each[3])
+            & (np.max(cal_val_1x2, axis=1) >= 0.55)
+        )
+        high_conf_acc = float(np.mean(np.argmax(cal_val_1x2[unanimous_mask], axis=1) == y1_val[unanimous_mask])) if np.sum(unanimous_mask) >= 20 else acc_1x2
+
+        # O/U 2.5 validation
+        v_ou1 = SoftmaxLogisticModel(2, l2=8.0).fit(X_tr, yo_tr)
+        v_ou2 = NeuralNetClassifier(2, hidden=12, l2=16.0, activation="tanh", seed=7).fit(X_tr, yo_tr)
+        v_ou3 = GradientBoostedStumpsNP(2, n_estimators=45, lr=0.08).fit(X_tr, yo_tr)
+        raw_val_ou = 0.40 * v_ou1.predict_proba(X_val) + 0.35 * v_ou2.predict_proba(X_val) + 0.25 * v_ou3.predict_proba(X_val)
+        self.temp_ou = _fit_temperature(yo_val, raw_val_ou)
+        cal_val_ou = _apply_temperature(raw_val_ou, self.temp_ou)
+        acc_ou = float(np.mean(np.argmax(cal_val_ou, axis=1) == yo_val))
+
+        # Refit final production models on 100% of historical matches
+        self.scaler = StandardScalerNP()
+        X_all = self.scaler.fit_transform(X)
+        self.m1_lr = SoftmaxLogisticModel(3, l2=8.0).fit(X_all, y1)
+        self.m2_mlp_tanh = NeuralNetClassifier(3, hidden=14, l2=16.0, activation="tanh", seed=42).fit(X_all, y1)
+        self.m3_mlp_sp = NeuralNetClassifier(3, hidden=18, l2=20.0, activation="softplus", seed=108).fit(X_all, y1)
+        self.m4_gbdt = GradientBoostedStumpsNP(3, n_estimators=55, lr=0.08).fit(X_all, y1)
+
+        self.ou_lr = SoftmaxLogisticModel(2, l2=8.0).fit(X_all, yo)
+        self.ou_mlp = NeuralNetClassifier(2, hidden=12, l2=16.0, activation="tanh", seed=7).fit(X_all, yo)
+        self.ou_gbdt = GradientBoostedStumpsNP(2, n_estimators=45, lr=0.08).fit(X_all, yo)
+
+        # Half-Time 1X2 (FHA) model
+        acc_ht = 0.0
+        if len(X_ht) >= 300:
+            Xht_s = self.scaler.transform(np.vstack(X_ht))
+            yht_arr = np.array(y_ht, dtype=int)
+            sp_ht = int(len(Xht_s) * 0.80)
+            ht1_v = SoftmaxLogisticModel(3, l2=10.0).fit(Xht_s[:sp_ht], yht_arr[:sp_ht])
+            ht2_v = NeuralNetClassifier(3, hidden=10, l2=18.0, activation="tanh", seed=19).fit(Xht_s[:sp_ht], yht_arr[:sp_ht])
+            p_ht_v = 0.55 * ht1_v.predict_proba(Xht_s[sp_ht:]) + 0.45 * ht2_v.predict_proba(Xht_s[sp_ht:])
+            self.temp_ht = _fit_temperature(yht_arr[sp_ht:], p_ht_v)
+            acc_ht = float(np.mean(np.argmax(_apply_temperature(p_ht_v, self.temp_ht), axis=1) == yht_arr[sp_ht:]))
+            self.ht_lr = SoftmaxLogisticModel(3, l2=10.0).fit(Xht_s, yht_arr)
+            self.ht_mlp = NeuralNetClassifier(3, hidden=10, l2=18.0, activation="tanh", seed=19).fit(Xht_s, yht_arr)
+
+        # Corner Total Regression model
+        corn_mae = 0.0
+        if len(X_corn) >= 300:
+            Xc_s = self.scaler.transform(np.vstack(X_corn))
+            yc_arr = np.array(y_corn, dtype=float)
+            sp_c = int(len(Xc_s) * 0.80)
+            c_val = RidgeRegressorNP(l2=35.0).fit(Xc_s[:sp_c], yc_arr[:sp_c])
+            corn_mae = float(np.mean(np.abs(c_val.predict(Xc_s[sp_c:]) - yc_arr[sp_c:])))
+            self.corn_reg = RidgeRegressorNP(l2=35.0).fit(Xc_s, yc_arr)
+
+        self.metrics = {
+            "status": "trained_v2",
+            "ensemble_models": 4,
+            "total_historical_matches": len(matches),
+            "training_samples": n_samples,
+            "validation_samples": len(X_val),
+            "val_accuracy_1x2": round(acc_1x2 * 100.0, 1),
+            "high_consensus_accuracy_1x2": round(high_conf_acc * 100.0, 1),
+            "val_log_loss_1x2": round(ll_1x2, 4),
+            "val_brier_1x2": round(brier_1x2, 4),
+            "val_accuracy_ou25": round(acc_ou * 100.0, 1),
+            "val_accuracy_ht": round(acc_ht * 100.0, 1),
+            "val_corner_mae": round(corn_mae, 2),
+            "teams_tracked": len(state.matches_played),
+            "espn_teams_tracked": len(self.hub.espn_standings),
+        }
+
+        self._save_weights(n_samples)
+        self._ready = True
+        return self.metrics
+
+    def _save_weights(self, n_samples: int) -> None:
+        try:
+            payload = {
+                "scaler_mean": self.scaler.mean,
+                "scaler_std": self.scaler.std,
+                "m1_W": self.m1_lr.W, "m1_b": self.m1_lr.b,
+                "m2_W1": self.m2_mlp_tanh.W1, "m2_b1": self.m2_mlp_tanh.b1,
+                "m2_W2": self.m2_mlp_tanh.W2, "m2_b2": self.m2_mlp_tanh.b2,
+                "m3_W1": self.m3_mlp_sp.W1, "m3_b1": self.m3_mlp_sp.b1,
+                "m3_W2": self.m3_mlp_sp.W2, "m3_b2": self.m3_mlp_sp.b2,
+                "m4_init": self.m4_gbdt.init_logits,
+                "m4_fi": self.m4_gbdt.feat_idx, "m4_th": self.m4_gbdt.thresh,
+                "m4_lv": self.m4_gbdt.left_val, "m4_rv": self.m4_gbdt.right_val,
+                "ou_lr_W": self.ou_lr.W, "ou_lr_b": self.ou_lr.b,
+                "ou_mlp_W1": self.ou_mlp.W1, "ou_mlp_b1": self.ou_mlp.b1,
+                "ou_mlp_W2": self.ou_mlp.W2, "ou_mlp_b2": self.ou_mlp.b2,
+                "ou_gb_init": self.ou_gbdt.init_logits,
+                "ou_gb_fi": self.ou_gbdt.feat_idx, "ou_gb_th": self.ou_gbdt.thresh,
+                "ou_gb_lv": self.ou_gbdt.left_val, "ou_gb_rv": self.ou_gbdt.right_val,
+            }
+            if self.ht_lr and self.ht_mlp:
+                payload.update({
+                    "ht_lr_W": self.ht_lr.W, "ht_lr_b": self.ht_lr.b,
+                    "ht_mlp_W1": self.ht_mlp.W1, "ht_mlp_b1": self.ht_mlp.b1,
+                    "ht_mlp_W2": self.ht_mlp.W2, "ht_mlp_b2": self.ht_mlp.b2,
+                })
+            if self.corn_reg:
+                payload.update({"corn_w": self.corn_reg.w, "corn_b": np.array([self.corn_reg.b])})
+            np.savez(MODEL_CACHE_PATH, **payload)
+            with open(MODEL_META_PATH, "w", encoding="utf-8") as f:
+                json.dump({
+                    "n_samples": n_samples,
+                    "temp_1x2": self.temp_1x2,
+                    "temp_ou": self.temp_ou,
+                    "temp_ht": self.temp_ht,
+                    "metrics": self.metrics,
+                }, f)
+        except Exception:
+            pass
+
+    def _load_weights(self, w: Any, meta: Dict[str, Any]) -> None:
+        self.scaler = StandardScalerNP(w["scaler_mean"], w["scaler_std"])
+        self.temp_1x2 = float(meta.get("temp_1x2", 1.0))
+        self.temp_ou = float(meta.get("temp_ou", 1.0))
+        self.temp_ht = float(meta.get("temp_ht", 1.0))
+        self.metrics = meta["metrics"]
+
+        self.m1_lr = SoftmaxLogisticModel(3)
+        self.m1_lr.W, self.m1_lr.b = w["m1_W"], w["m1_b"]
+
+        self.m2_mlp_tanh = NeuralNetClassifier(3, hidden=w["m2_W1"].shape[1], activation="tanh")
+        self.m2_mlp_tanh.W1, self.m2_mlp_tanh.b1, self.m2_mlp_tanh.W2, self.m2_mlp_tanh.b2 = (
+            w["m2_W1"], w["m2_b1"], w["m2_W2"], w["m2_b2"]
+        )
+
+        self.m3_mlp_sp = NeuralNetClassifier(3, hidden=w["m3_W1"].shape[1], activation="softplus")
+        self.m3_mlp_sp.W1, self.m3_mlp_sp.b1, self.m3_mlp_sp.W2, self.m3_mlp_sp.b2 = (
+            w["m3_W1"], w["m3_b1"], w["m3_W2"], w["m3_b2"]
+        )
+
+        self.m4_gbdt = GradientBoostedStumpsNP(3, n_estimators=w["m4_fi"].shape[0], lr=0.08)
+        self.m4_gbdt.init_logits = w["m4_init"]
+        self.m4_gbdt.feat_idx, self.m4_gbdt.thresh = w["m4_fi"], w["m4_th"]
+        self.m4_gbdt.left_val, self.m4_gbdt.right_val = w["m4_lv"], w["m4_rv"]
+
+        self.ou_lr = SoftmaxLogisticModel(2)
+        self.ou_lr.W, self.ou_lr.b = w["ou_lr_W"], w["ou_lr_b"]
+
+        self.ou_mlp = NeuralNetClassifier(2, hidden=w["ou_mlp_W1"].shape[1], activation="tanh")
+        self.ou_mlp.W1, self.ou_mlp.b1, self.ou_mlp.W2, self.ou_mlp.b2 = (
+            w["ou_mlp_W1"], w["ou_mlp_b1"], w["ou_mlp_W2"], w["ou_mlp_b2"]
+        )
+
+        self.ou_gbdt = GradientBoostedStumpsNP(2, n_estimators=w["ou_gb_fi"].shape[0], lr=0.08)
+        self.ou_gbdt.init_logits = w["ou_gb_init"]
+        self.ou_gbdt.feat_idx, self.ou_gbdt.thresh = w["ou_gb_fi"], w["ou_gb_th"]
+        self.ou_gbdt.left_val, self.ou_gbdt.right_val = w["ou_gb_lv"], w["ou_gb_rv"]
+
+        if "ht_lr_W" in w:
+            self.ht_lr = SoftmaxLogisticModel(3)
+            self.ht_lr.W, self.ht_lr.b = w["ht_lr_W"], w["ht_lr_b"]
+            self.ht_mlp = NeuralNetClassifier(3, hidden=w["ht_mlp_W1"].shape[1], activation="tanh")
+            self.ht_mlp.W1, self.ht_mlp.b1, self.ht_mlp.W2, self.ht_mlp.b2 = (
+                w["ht_mlp_W1"], w["ht_mlp_b1"], w["ht_mlp_W2"], w["ht_mlp_b2"]
+            )
+        if "corn_w" in w:
+            self.corn_reg = RidgeRegressorNP()
+            self.corn_reg.w = w["corn_w"]
+            self.corn_reg.b = float(w["corn_b"][0])
+
+    # -----------------------------------------------------------------------
+    # Analyze a Single Live HKJC Match (All 7 Markets + Consensus)
+    # -----------------------------------------------------------------------
+
+    def analyze_match(self, match: Dict[str, Any]) -> Dict[str, Any]:
+        if not self._ready:
+            self.train_or_load()
+
+        home_en = match["homeTeam"]["name_en"]
+        away_en = match["awayTeam"]["name_en"]
+        home_ch = match["homeTeam"]["name_ch"]
+        away_ch = match["awayTeam"]["name_ch"]
+        odds = match["odds"]
+
+        # Guard against matching women's matches to men's standings/history
+        tourn_code = (match.get("tournament", {}).get("code") or "").upper()
+        tourn_en = (match.get("tournament", {}).get("name_en") or "").lower()
+        tourn_ch = match.get("tournament", {}).get("name_ch") or ""
+        is_womens = (
+            tourn_code.endswith("W")
+            or "women" in tourn_en
+            or "女" in tourn_ch
+            or "女" in home_ch
+            or "女" in away_ch
+        )
+
+        hist_keys = list(self.state.matches_played.keys())
+        espn_keys = list(self.hub.espn_standings.keys())
+
+        h_hist = None if is_womens else best_team_match(home_en, hist_keys)
+        a_hist = None if is_womens else best_team_match(away_en, hist_keys)
+        h_espn_key = None if is_womens else best_team_match(home_en, espn_keys)
+        a_espn_key = None if is_womens else best_team_match(away_en, espn_keys)
+        h_espn = self.hub.espn_standings.get(h_espn_key) if h_espn_key else None
+        a_espn = self.hub.espn_standings.get(a_espn_key) if a_espn_key else None
+
+        has_full_hist = bool(
+            h_hist and a_hist
+            and self.state.matches_played[h_hist] >= 5
+            and self.state.matches_played[a_hist] >= 5
+        )
+        has_espn = bool(h_espn and a_espn)
+
+        # Market-implied HAD & HIL consensus
+        had = odds.get("HAD")
+        mp_h = mp_d = mp_a = None
+        if had and had.get("H") and had.get("D") and had.get("A"):
+            mp_h, mp_d, mp_a = devig_odds([had["H"], had["D"], had["A"]])
+
+        hil_lines = odds.get("HIL") or []
+        ref_hil_val = ref_p_over = None
+        for ln in hil_lines:
+            vals = parse_line_condition(ln["condition"])
+            if vals:
+                avg_t = sum(vals) / len(vals)
+                if ln.get("main") or ref_hil_val is None or abs(avg_t - 2.5) < abs(ref_hil_val - 2.5):
+                    ref_hil_val = avg_t
+                    ref_p_over = devig_odds([ln["H"], ln["L"]])[0]
+                    if ln.get("main"):
+                        break
+
+        mkt_lh, mkt_la = fit_lambdas_from_market(mp_h, mp_d, mp_a, ref_hil_val, ref_p_over)
+        mkt_mat = dixon_coles_matrix(mkt_lh, mkt_la)
+        if mp_h is None:
+            mp_h = float(np.sum(np.tril(mkt_mat, k=-1)))
+            mp_d = float(np.sum(np.diag(mkt_mat)))
+            mp_a = float(np.sum(np.triu(mkt_mat, k=1)))
+
+        # Statistical & 4-Model ML Ensemble
+        data_level = "market_model"
+        data_badge = "盤口統計模型"
+        stat_lh, stat_la = mkt_lh, mkt_la
+
+        if has_full_hist:
+            data_level = "full_ml"
+            data_badge = "3季數據 + 4模型ML + 即時積分" if has_espn else "3季歷史數據 + 4模型ML集成"
+            stat_lh = 0.52 * self.state.att_home[h_hist] + 0.48 * self.state.def_away[a_hist]
+            stat_la = 0.52 * self.state.att_away[a_hist] + 0.48 * self.state.def_home[h_hist]
+            if has_espn:
+                espn_lh = 0.5 * (h_espn["gf_pg"] * 1.08 + a_espn["ga_pg"] * 1.06)
+                espn_la = 0.5 * (a_espn["gf_pg"] * 0.92 + h_espn["ga_pg"] * 0.94)
+                stat_lh = 0.72 * stat_lh + 0.28 * espn_lh
+                stat_la = 0.72 * stat_la + 0.28 * espn_la
+        elif has_espn:
+            data_level = "espn_stats"
+            data_badge = "聯賽積分數據 + 泊松入球模型"
+            stat_lh = 0.5 * (h_espn["gf_pg"] * 1.10 + a_espn["ga_pg"] * 1.06)
+            stat_la = 0.5 * (a_espn["gf_pg"] * 0.92 + h_espn["ga_pg"] * 0.94)
+
+        stat_mat = dixon_coles_matrix(stat_lh, stat_la)
+        sp_h = float(np.sum(np.tril(stat_mat, k=-1)))
+        sp_d = float(np.sum(np.diag(stat_mat)))
+        sp_a = float(np.sum(np.triu(stat_mat, k=1)))
+        i_idx, j_idx = np.indices(stat_mat.shape)
+        sp_o25 = float(np.sum(stat_mat[(i_idx + j_idx) > 2.5]))
+
+        # Run 4-Model Ensemble + Consensus Check
+        ml_1x2 = None
+        ml_o25 = None
+        ml_ht = None
+        ml_corn_pred = None
+        consensus_info = {
+            "agreement": 2,
+            "total": 2,
+            "spread_pct": 4.0,
+            "stable": True,
+            "label": "盤口＋統計模型一致",
+            "penalty": 0.0,
+        }
+
+        if has_full_hist and self.scaler is not None and self.m1_lr is not None:
+            oh = had["H"] if had else None
+            od = had["D"] if had else None
+            oa = had["A"] if had else None
+            feats = self.scaler.transform(
+                self.state.build_features(h_hist, a_hist, oh, od, oa).reshape(1, -1)
+            )
+            p_m1 = self.m1_lr.predict_proba(feats)[0]
+            p_m2 = self.m2_mlp_tanh.predict_proba(feats)[0]
+            p_m3 = self.m3_mlp_sp.predict_proba(feats)[0]
+            p_m4 = self.m4_gbdt.predict_proba(feats)[0]
+
+            raw_ens = (0.35 * p_m1 + 0.25 * p_m2 + 0.20 * p_m3 + 0.20 * p_m4).reshape(1, -1)
+            cal_ens = _apply_temperature(raw_ens, self.temp_1x2)[0]
+            ml_1x2 = (float(cal_ens[0]), float(cal_ens[1]), float(cal_ens[2]))
+
+            # Consensus across the 4 ML models
+            top_cls = int(np.argmax(cal_ens))
+            model_votes = [int(np.argmax(p)) for p in (p_m1, p_m2, p_m3, p_m4)]
+            agree = sum(1 for v in model_votes if v == top_cls)
+            cls_probs = [float(p[top_cls]) for p in (p_m1, p_m2, p_m3, p_m4)]
+            spread = (max(cls_probs) - min(cls_probs)) * 100.0
+            if agree == 4 and spread <= 9.0:
+                c_label, stable, pen = "4/4 模型高度一致", True, 4.0
+            elif agree >= 3 and spread <= 13.0:
+                c_label, stable, pen = f"{agree}/4 模型一致睇好", True, 1.5
+            else:
+                c_label, stable, pen = f"模型有分歧 ({agree}/4)，建議減注", False, -7.0
+            consensus_info = {
+                "agreement": agree,
+                "total": 4,
+                "spread_pct": round(spread, 1),
+                "stable": stable,
+                "label": c_label,
+                "penalty": pen,
+            }
+
+            raw_ou = (
+                0.40 * self.ou_lr.predict_proba(feats)
+                + 0.35 * self.ou_mlp.predict_proba(feats)
+                + 0.25 * self.ou_gbdt.predict_proba(feats)
+            )
+            cal_ou = _apply_temperature(raw_ou, self.temp_ou)[0]
+            ml_o25 = float(cal_ou[1])
+
+            if self.ht_lr and self.ht_mlp:
+                raw_ht = 0.55 * self.ht_lr.predict_proba(feats) + 0.45 * self.ht_mlp.predict_proba(feats)
+                cal_ht = _apply_temperature(raw_ht, self.temp_ht)[0]
+                ml_ht = (float(cal_ht[0]), float(cal_ht[1]), float(cal_ht[2]))
+
+            if self.corn_reg and self.state.corner_matches[h_hist] >= 3 and self.state.corner_matches[a_hist] >= 3:
+                ml_corn_pred = float(np.clip(self.corn_reg.predict(feats)[0], 6.5, 14.5))
+
+        # Blend Final Probabilities
+        if data_level == "full_ml" and ml_1x2 is not None:
+            final_h = 0.55 * ml_1x2[0] + 0.20 * sp_h + 0.25 * mp_h
+            final_d = 0.55 * ml_1x2[1] + 0.20 * sp_d + 0.25 * mp_d
+            final_a = 0.55 * ml_1x2[2] + 0.20 * sp_a + 0.25 * mp_a
+            mkt_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
+            final_o25 = 0.50 * ml_o25 + 0.25 * sp_o25 + 0.25 * mkt_o25
+            blend_lh = 0.55 * stat_lh + 0.45 * mkt_lh
+            blend_la = 0.55 * stat_la + 0.45 * mkt_la
+        elif data_level == "espn_stats":
+            ppg_diff = (h_espn["ppg"] - a_espn["ppg"]) if has_espn else 0.0
+            final_h = 0.45 * sp_h + 0.55 * mp_h + np.clip(ppg_diff * 0.025, -0.04, 0.04)
+            final_d = 0.45 * sp_d + 0.55 * mp_d
+            final_a = 0.45 * sp_a + 0.55 * mp_a - np.clip(ppg_diff * 0.025, -0.04, 0.04)
+            mkt_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
+            final_o25 = 0.45 * sp_o25 + 0.55 * mkt_o25
+            blend_lh = 0.45 * stat_lh + 0.55 * mkt_lh
+            blend_la = 0.45 * stat_la + 0.55 * mkt_la
+        else:
+            final_h, final_d, final_a = mp_h, mp_d, mp_a
+            final_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
+            blend_lh, blend_la = mkt_lh, mkt_la
+
+        s123 = max(final_h + final_d + final_a, 1e-6)
+        final_h, final_d, final_a = final_h / s123, final_d / s123, final_a / s123
+        final_o25 = float(np.clip(final_o25, 0.10, 0.90))
+
+        base_mat = dixon_coles_matrix(blend_lh, blend_la)
+        final_mat = calibrate_matrix_to_probs(base_mat, final_h, final_d, final_a, final_o25)
+
+        exp_home_goals = float(np.sum(i_idx * final_mat))
+        exp_away_goals = float(np.sum(j_idx * final_mat))
+        btts_prob = float(np.sum(final_mat[(i_idx >= 1) & (j_idx >= 1)]))
+
+        # Total goals PMF for HIL evaluation
+        goal_tot_pmf = np.zeros(2 * MAX_GOALS + 1, dtype=float)
+        for gi in range(MAX_GOALS + 1):
+            for gj in range(MAX_GOALS + 1):
+                goal_tot_pmf[gi + gj] += final_mat[gi, gj]
+
+        # Half-Time 1X2 (FHA) calibrated probabilities
+        fha = odds.get("FHA")
+        fha_mkt = None
+        if fha and fha.get("H") and fha.get("D") and fha.get("A"):
+            fha_mkt = devig_odds([fha["H"], fha["D"], fha["A"]])
+
+        m1_stat = dixon_coles_matrix(exp_home_goals * 0.43, exp_away_goals * 0.43, rho=-0.05, max_g=MAX_HALF_GOALS)
+        ht_stat = (
+            float(np.sum(np.tril(m1_stat, k=-1))),
+            float(np.sum(np.diag(m1_stat))),
+            float(np.sum(np.triu(m1_stat, k=1))),
+        )
+        if ml_ht and fha_mkt:
+            ht_h = 0.50 * ml_ht[0] + 0.20 * ht_stat[0] + 0.30 * fha_mkt[0]
+            ht_d = 0.50 * ml_ht[1] + 0.20 * ht_stat[1] + 0.30 * fha_mkt[1]
+            ht_a = 0.50 * ml_ht[2] + 0.20 * ht_stat[2] + 0.30 * fha_mkt[2]
+        elif ml_ht:
+            ht_h, ht_d, ht_a = 0.70 * ml_ht[0] + 0.30 * ht_stat[0], 0.70 * ml_ht[1] + 0.30 * ht_stat[1], 0.70 * ml_ht[2] + 0.30 * ht_stat[2]
+        elif fha_mkt:
+            ht_h, ht_d, ht_a = 0.35 * ht_stat[0] + 0.65 * fha_mkt[0], 0.35 * ht_stat[1] + 0.65 * fha_mkt[1], 0.35 * ht_stat[2] + 0.65 * fha_mkt[2]
+        else:
+            ht_h, ht_d, ht_a = ht_stat
+        sht = max(ht_h + ht_d + ht_a, 1e-6)
+        ht_probs = (ht_h / sht, ht_d / sht, ht_a / sht)
+
+        # Corner Total Expected Mean & Negative Binomial PMF
+        chl_lines = odds.get("CHL") or []
+        mkt_corn_mu = None
+        if chl_lines:
+            main_chl = chl_lines[0]
+            c_vals = parse_line_condition(main_chl["condition"])
+            if c_vals:
+                p_c_over = devig_odds([main_chl["H"], main_chl["L"]])[0]
+                mkt_corn_mu = infer_corner_mean_from_line(sum(c_vals) / len(c_vals), p_c_over)
+
+        stat_corn_mu = None
+        if has_full_hist and self.state.corner_matches[h_hist] >= 3 and self.state.corner_matches[a_hist] >= 3:
+            c_h = 0.5 * (self.state.corn_for_home[h_hist] + self.state.corn_ag_away[a_hist])
+            c_a = 0.5 * (self.state.corn_for_away[a_hist] + self.state.corn_ag_home[h_hist])
+            stat_corn_mu = c_h + c_a
+            if ml_corn_pred is not None:
+                stat_corn_mu = 0.55 * ml_corn_pred + 0.45 * stat_corn_mu
+
+        if stat_corn_mu is not None and mkt_corn_mu is not None:
+            exp_corners = 0.52 * stat_corn_mu + 0.48 * mkt_corn_mu
+        elif stat_corn_mu is not None:
+            exp_corners = stat_corn_mu
+        elif mkt_corn_mu is not None:
+            exp_corners = mkt_corn_mu
+        else:
+            exp_corners = 9.8
+        corn_pmf = corner_nbinom_pmf(exp_corners)
+
+        # -------------------------------------------------------------------
+        # Evaluate All 7 Markets
+        # -------------------------------------------------------------------
+        candidates: List[Dict[str, Any]] = []
+
+        # 1. HAD (主客和)
+        had_analysis = []
+        if had:
+            for code, label, prob in [
+                ("H", f"主勝 ({home_ch})", final_h),
+                ("D", "和局", final_d),
+                ("A", f"客勝 ({away_ch})", final_a),
+            ]:
+                od = had.get(code)
+                if not od:
+                    continue
+                ev = (prob * od - 1.0) * 100.0
+                item = {
+                    "market": "HAD", "market_ch": "主客和", "code": code, "main": True,
+                    "selection": label, "odds": od, "prob": round(prob * 100.0, 1),
+                    "fair_odds": round(1.0 / max(prob, 0.01), 2), "ev": round(ev, 1),
+                }
+                had_analysis.append(item)
+                candidates.append(item)
+
+        # 2. HDC (讓球)
+        hdc_analysis = []
+        for ln in (odds.get("HDC") or [])[:4]:
+            cond = ln["condition"]
+            for side, team_name in [("H", home_ch), ("A", away_ch)]:
+                od = ln[side]
+                res = evaluate_asian_handicap(final_mat, cond, side, od)
+                disp_cond = cond if side == "H" else _invert_handicap_str(cond)
+                item = {
+                    "market": "HDC", "market_ch": "讓球", "line": cond, "main": ln.get("main", False),
+                    "side": side, "selection": f"{team_name} ({disp_cond})",
+                    "odds": od, "prob": res["eff_win_prob"], "raw_win_prob": res["win_prob"],
+                    "push_prob": res["push_prob"], "fair_odds": res["fair_odds"], "ev": res["ev"],
+                }
+                hdc_analysis.append(item)
+                if ln.get("main") or abs(res["ev"]) < 25:
+                    candidates.append(item)
+
+        # 3. HIL (入球大細)
+        hil_analysis = []
+        for ln in (odds.get("HIL") or [])[:4]:
+            cond = ln["condition"]
+            for side, side_ch in [("H", "大"), ("L", "細")]:
+                od = ln[side]
+                res = evaluate_hilo_dist(goal_tot_pmf, cond, side, od)
+                item = {
+                    "market": "HIL", "market_ch": "入球大細", "line": cond, "main": ln.get("main", False),
+                    "side": side, "selection": f"入球{side_ch} ({cond}球)",
+                    "odds": od, "prob": res["eff_win_prob"], "raw_win_prob": res["win_prob"],
+                    "push_prob": res["push_prob"], "fair_odds": res["fair_odds"], "ev": res["ev"],
+                }
+                hil_analysis.append(item)
+                if ln.get("main") or abs(res["ev"]) < 25:
+                    candidates.append(item)
+
+        # 4. CHL (角球大細)
+        chl_analysis = []
+        for ln in chl_lines[:4]:
+            cond = ln["condition"]
+            for side, side_ch in [("H", "大"), ("L", "細")]:
+                od = ln[side]
+                res = evaluate_hilo_dist(corn_pmf, cond, side, od)
+                item = {
+                    "market": "CHL", "market_ch": "角球大細", "line": cond, "main": ln.get("main", False),
+                    "side": side, "selection": f"角球{side_ch} ({cond}個)",
+                    "odds": od, "prob": res["eff_win_prob"], "raw_win_prob": res["win_prob"],
+                    "push_prob": res["push_prob"], "fair_odds": res["fair_odds"], "ev": res["ev"],
+                }
+                chl_analysis.append(item)
+                if ln.get("main") and stat_corn_mu is not None:
+                    candidates.append(item)
+
+        # 5. FHA (半場主客和)
+        fha_analysis = []
+        if fha:
+            for code, label, prob in [
+                ("H", f"半場主勝 ({home_ch})", ht_probs[0]),
+                ("D", "半場和局", ht_probs[1]),
+                ("A", f"半場客勝 ({away_ch})", ht_probs[2]),
+            ]:
+                od = fha.get(code)
+                if not od:
+                    continue
+                ev = (prob * od - 1.0) * 100.0
+                item = {
+                    "market": "FHA", "market_ch": "半場主客和", "code": code, "main": True,
+                    "selection": label, "odds": od, "prob": round(prob * 100.0, 1),
+                    "fair_odds": round(1.0 / max(prob, 0.01), 2), "ev": round(ev, 1),
+                }
+                fha_analysis.append(item)
+
+        # 6. HFT (半全場)
+        hft_probs = compute_hft_matrix(exp_home_goals, exp_away_goals, ht_probs, (final_h, final_d, final_a))
+        hft_odds_map = {x["code"]: x["odds"] for x in (odds.get("HFT") or [])}
+        hft_all = []
+        for code, ch_name in HFT_LABELS_CH.items():
+            pr = hft_probs.get(code, 0.0)
+            od = hft_odds_map.get(code)
+            ev = (pr * od - 1.0) * 100.0 if od else None
+            hft_all.append({
+                "code": code, "label": ch_name, "prob": round(pr * 100.0, 1),
+                "odds": od, "ev": round(ev, 1) if ev is not None else None,
+            })
+        top_hft = sorted(hft_all, key=lambda x: x["prob"], reverse=True)[:4]
+        val_hft = sorted(
+            [x for x in hft_all if x["odds"] and x["prob"] >= 6.0],
+            key=lambda x: x["ev"] if x["ev"] is not None else -999,
+            reverse=True,
+        )[:2]
+
+        # 7. CRS (波膽)
+        crs_odds_map = {x["score"]: x["odds"] for x in (odds.get("CRS") or [])}
+        crs_all = []
+        for hg in range(6):
+            for ag in range(6):
+                p_sc = float(final_mat[hg, ag])
+                key = f"{hg:02d}:{ag:02d}"
+                od = crs_odds_map.get(key)
+                ev = (p_sc * od - 1.0) * 100.0 if od else None
+                crs_all.append({
+                    "score": f"{hg}-{ag}", "hkjc_key": key, "prob": round(p_sc * 100.0, 1),
+                    "odds": od, "ev": round(ev, 1) if ev is not None else None,
+                })
+        top_scores = sorted(crs_all, key=lambda x: x["prob"], reverse=True)[:4]
+        value_scores = sorted(
+            [x for x in crs_all if x["odds"] and x["prob"] >= 4.5],
+            key=lambda x: x["ev"] if x["ev"] is not None else -999,
+            reverse=True,
+        )[:2]
+
+        # Rank Primary / Safe / Value Picks
+        practical = [c for c in candidates if 1.50 <= c["odds"] <= 4.50 and c["prob"] >= 35.0]
+        if not practical:
+            practical = [c for c in candidates if 1.32 <= c["odds"] <= 4.80 and c["prob"] >= 32.0] or candidates
+
+        def _primary_score(c: Dict[str, Any]) -> float:
+            is_main = (c["market"] in ("HAD", "FHA")) or bool(c.get("main"))
+            main_bonus = 6.5 if is_main else -2.5
+            ev_capped = float(np.clip(c["ev"], -12.0, 14.0))
+            return (c["prob"] * 0.44) + (ev_capped * 3.0) + main_bonus
+
+        best_pick = max(practical, key=_primary_score) if practical else None
+
+        safe_pool = [c for c in candidates if c["odds"] >= 1.28 and c["prob"] >= 58.0]
+        safe_pool.sort(key=lambda c: (c["prob"] * 0.92 + max(c["ev"], -8.0) * 1.15), reverse=True)
+        safe_pick = next((c for c in safe_pool if best_pick and c["selection"] != best_pick["selection"]), None)
+        if not safe_pick and safe_pool:
+            safe_pick = safe_pool[0]
+
+        val_pool = [c for c in candidates if c["odds"] >= 1.70 and c["prob"] >= 30.0]
+        val_pool.sort(key=lambda c: (c["ev"] * 1.85 + c["prob"] * 0.14), reverse=True)
+        value_pick = next((c for c in val_pool if best_pick and c["selection"] != best_pick["selection"]), None)
+        if not value_pick and val_pool:
+            value_pick = val_pool[0]
+
+        confidence = self._compute_confidence(best_pick, data_level, consensus_info)
+
+        home_profile = self._build_team_profile(home_ch, home_en, h_hist, h_espn)
+        away_profile = self._build_team_profile(away_ch, away_en, a_hist, a_espn)
+        h2h_list = []
+        if h_hist and a_hist:
+            h2h_list = list(reversed(self.state.h2h.get(tuple(sorted([h_hist, a_hist])), [])[-5:]))
+
+        reasons = self._generate_cantonese_reasons(
+            home_ch, away_ch, best_pick, final_h, final_d, final_a,
+            exp_home_goals, exp_away_goals, exp_corners, btts_prob,
+            home_profile, away_profile, h2h_list, consensus_info
+        )
+
+        def _best_in_market(opts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            if not opts:
+                return None
+            pool = [c for c in opts if c["odds"] >= 1.40] or opts
+            return max(
+                pool,
+                key=lambda c: c["prob"] * 0.45 + c["ev"] * 2.4 + (7.0 if c.get("main") else 0.0),
+            )
+
+        best_had = _best_in_market(had_analysis)
+        best_hdc = _best_in_market(hdc_analysis)
+        best_hil = _best_in_market(hil_analysis)
+        best_chl = _best_in_market(chl_analysis)
+        best_fha = _best_in_market(fha_analysis)
+
+        return {
+            "match": {
+                "id": match["id"], "frontEndId": match["frontEndId"],
+                "kickOffTime": match["kickOffTime"], "status": match["status"],
+                "inplay": match["inplay"], "tournament": match["tournament"],
+                "homeTeam": match["homeTeam"], "awayTeam": match["awayTeam"],
+                "runningResult": match.get("runningResult"),
+            },
+            "data_coverage": {
+                "level": data_level, "badge": data_badge,
+                "has_historical_ml": has_full_hist, "has_espn_standings": has_espn,
+                "has_corner_history": stat_corn_mu is not None,
+            },
+            "consensus": consensus_info,
+            "summary": {
+                "best_pick": best_pick, "safe_pick": safe_pick, "value_pick": value_pick,
+                "confidence_pct": confidence["pct"], "confidence_stars": confidence["stars"],
+                "confidence_label": confidence["label"], "reasons": reasons,
+            },
+            "probabilities": {
+                "home_win": round(final_h * 100.0, 1),
+                "draw": round(final_d * 100.0, 1),
+                "away_win": round(final_a * 100.0, 1),
+                "ht_home": round(ht_probs[0] * 100.0, 1),
+                "ht_draw": round(ht_probs[1] * 100.0, 1),
+                "ht_away": round(ht_probs[2] * 100.0, 1),
+                "over_25": round(float(np.sum(final_mat[(i_idx + j_idx) > 2.5])) * 100.0, 1),
+                "under_25": round(float(np.sum(final_mat[(i_idx + j_idx) <= 2.5])) * 100.0, 1),
+                "btts_yes": round(btts_prob * 100.0, 1),
+                "expected_home_goals": round(exp_home_goals, 2),
+                "expected_away_goals": round(exp_away_goals, 2),
+                "expected_total_goals": round(exp_home_goals + exp_away_goals, 2),
+                "expected_corners": round(exp_corners, 1),
+            },
+            "markets": {
+                "HAD": {"best": best_had, "options": had_analysis},
+                "HDC": {"best": best_hdc, "options": hdc_analysis},
+                "HIL": {"best": best_hil, "options": hil_analysis},
+                "CHL": {"best": best_chl, "options": chl_analysis},
+                "FHA": {"best": best_fha, "options": fha_analysis},
+                "HFT": {"top_combos": top_hft, "value_combos": val_hft},
+                "CRS": {"top_scores": top_scores, "value_scores": value_scores},
+            },
+            "team_stats": {"home": home_profile, "away": away_profile, "h2h": h2h_list},
+            "model_info": self.metrics,
+        }
+
+    # -----------------------------------------------------------------------
+    # Smart Parlay Combination Optimizer (過關組合提議)
+    # -----------------------------------------------------------------------
+
+    def build_parlays(self, matches: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Build 3 diversified, high-consensus parlay tickets across independent upcoming matches."""
+        upcoming = [m for m in matches if not m.get("inplay")] or matches
+        analyzed_legs: List[Dict[str, Any]] = []
+
+        for m in upcoming:
+            try:
+                an = self.analyze_match(m)
+                if not an["consensus"]["stable"]:
+                    continue  # Skip noisy/disagreed matches for parlays!
+                cov = an["data_coverage"]["level"]
+                cov_w = 18.0 if cov == "full_ml" else (6.0 if cov == "espn_stats" else -10.0)
+
+                # Gather candidate single legs per match (choose best safe leg & best value leg)
+                all_opts = (
+                    an["markets"]["HAD"]["options"]
+                    + [x for x in an["markets"]["HDC"]["options"] if x.get("main")]
+                    + [x for x in an["markets"]["HIL"]["options"] if x.get("main")]
+                    + [x for x in an["markets"]["CHL"]["options"] if x.get("main") and an["data_coverage"]["has_corner_history"]]
+                )
+                if not all_opts:
+                    continue
+
+                # Best high-prob safe leg for this match (odds 1.32 - 2.05)
+                safe_cands = [o for o in all_opts if 1.32 <= o["odds"] <= 2.15 and o["prob"] >= 54.0 and o["ev"] >= -6.5]
+                safe_leg = max(safe_cands, key=lambda o: o["prob"] * 0.9 + o["ev"] * 1.8) if safe_cands else None
+
+                # Best balanced/value leg for this match (odds 1.52 - 3.20)
+                val_cands = [o for o in all_opts if 1.52 <= o["odds"] <= 3.20 and o["prob"] >= 42.0 and o["ev"] >= -3.5]
+                val_leg = max(val_cands, key=lambda o: o["ev"] * 2.4 + o["prob"] * 0.5) if val_cands else None
+
+                analyzed_legs.append({
+                    "match_id": m["id"],
+                    "frontEndId": m["frontEndId"],
+                    "kickOffTime": m["kickOffTime"],
+                    "tournament": m["tournament"],
+                    "homeTeam": m["homeTeam"],
+                    "awayTeam": m["awayTeam"],
+                    "data_badge": an["data_coverage"]["badge"],
+                    "consensus_label": an["consensus"]["label"],
+                    "confidence_pct": an["summary"]["confidence_pct"],
+                    "top_reason": an["summary"]["reasons"][0] if an["summary"]["reasons"] else "",
+                    "cov_w": cov_w,
+                    "safe_leg": safe_leg,
+                    "val_leg": val_leg,
+                })
+            except Exception:
+                continue
+
+        def _make_ticket(
+            ticket_id: str, title: str, subtitle: str, badge: str, legs: List[Tuple[Dict[str, Any], Dict[str, Any]]]
+        ) -> Optional[Dict[str, Any]]:
+            if len(legs) < 2:
+                return None
+            comb_odds = 1.0
+            comb_prob = 1.0
+            formatted_legs = []
+            for item, pick in legs:
+                comb_odds *= pick["odds"]
+                comb_prob *= (pick["prob"] / 100.0)
+                formatted_legs.append({
+                    "match_id": item["match_id"],
+                    "frontEndId": item["frontEndId"],
+                    "kickOffTime": item["kickOffTime"],
+                    "tournament": item["tournament"]["name_ch"],
+                    "match_title": f"{item['homeTeam']['name_ch']} vs {item['awayTeam']['name_ch']}",
+                    "market_ch": pick["market_ch"],
+                    "selection": pick["selection"],
+                    "odds": pick["odds"],
+                    "prob": pick["prob"],
+                    "ev": pick["ev"],
+                    "consensus": item["consensus_label"],
+                    "reason": item["top_reason"],
+                })
+            comb_ev = (comb_prob * comb_odds - 1.0) * 100.0
+            return {
+                "id": ticket_id,
+                "title": title,
+                "subtitle": subtitle,
+                "badge": badge,
+                "leg_count": len(formatted_legs),
+                "combined_odds": round(comb_odds, 2),
+                "combined_prob": round(comb_prob * 100.0, 1),
+                "combined_ev": round(comb_ev, 1),
+                "legs": formatted_legs,
+            }
+
+        tickets: List[Dict[str, Any]] = []
+
+        # Ticket 1: 穩陣 2 串 1 (Highest hit probability + 4-model consensus)
+        safe_ranked = sorted(
+            [x for x in analyzed_legs if x["safe_leg"] is not None],
+            key=lambda x: x["safe_leg"]["prob"] * 1.1 + x["safe_leg"]["ev"] * 1.4 + x["cov_w"],
+            reverse=True,
+        )
+        t1 = _make_ticket(
+            "safe_2x1", "穩陣精選 2 串 1",
+            "嚴選兩場 4 模型高度一致、勝率最高嘅主流穩膽，追求穩定命中。",
+            "最高勝率",
+            [(x, x["safe_leg"]) for x in safe_ranked[:2]],
+        )
+        if t1:
+            tickets.append(t1)
+
+        # Ticket 2: 平衡實戰 3 串 1 (Mix of strong probability & positive EV across 3 matches)
+        bal_ranked = sorted(
+            [x for x in analyzed_legs if x["val_leg"] is not None],
+            key=lambda x: x["val_leg"]["prob"] * 0.75 + x["val_leg"]["ev"] * 2.1 + x["cov_w"],
+            reverse=True,
+        )
+        t2 = _make_ticket(
+            "balanced_3x1", "平衡重心 3 串 1",
+            "三場唔同賽事主流盤口組合，兼顧過關命中率同正值搏回報。",
+            "攻守平衡",
+            [(x, x["val_leg"]) for x in bal_ranked[:3]],
+        )
+        if t2:
+            tickets.append(t2)
+
+        # Ticket 3: 高值搏進階 4 串 1 (or 3x1 if fewer positive EV matches)
+        ev_ranked = sorted(
+            [x for x in analyzed_legs if x["val_leg"] is not None and x["val_leg"]["ev"] > 0.0],
+            key=lambda x: x["val_leg"]["ev"] * 2.5 + x["val_leg"]["prob"] * 0.35 + x["cov_w"],
+            reverse=True,
+        )
+        if len(ev_ranked) >= 4:
+            t3 = _make_ticket(
+                "value_4x1", "正值搏進階 4 串 1",
+                "全部揀選模型算出正 EV（被馬會低估）嘅高倍選項，適合小注博高回報。",
+                "高倍正 EV",
+                [(x, x["val_leg"]) for x in ev_ranked[:4]],
+            )
+            if t3:
+                tickets.append(t3)
+        elif len(ev_ranked) >= 3:
+            t3 = _make_ticket(
+                "value_3x1", "正值搏進階 3 串 1",
+                "三場全正值搏率（+EV）精選組合，適合小注以小博大。",
+                "高倍正 EV",
+                [(x, x["val_leg"]) for x in ev_ranked[:3]],
+            )
+            if t3:
+                tickets.append(t3)
+
+        return {
+            "total_scanned": len(upcoming),
+            "stable_matches_found": len(analyzed_legs),
+            "parlays": tickets,
+        }
+
+    def _compute_confidence(
+        self, best_pick: Optional[Dict[str, Any]], data_level: str, consensus: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        if not best_pick:
+            return {"pct": 50, "stars": 2, "label": "一般參考"}
+        base = best_pick["prob"]
+        ev_bonus = float(np.clip(best_pick["ev"], -6.0, 12.0)) * 1.35
+        data_bonus = 6.0 if data_level == "full_ml" else (2.5 if data_level == "espn_stats" else -3.0)
+        cons_bonus = float(consensus.get("penalty", 0.0))
+        score = int(np.clip(round(base + ev_bonus + data_bonus + cons_bonus), 40, 93))
+        if not consensus.get("stable", True):
+            score = min(score, 66)
+        if score >= 80:
+            return {"pct": score, "stars": 5, "label": "極高信心"}
+        if score >= 70:
+            return {"pct": score, "stars": 4, "label": "高信心"}
+        if score >= 60:
+            return {"pct": score, "stars": 3, "label": "穩健心水"}
+        return {"pct": score, "stars": 2, "label": "小注怡情"}
+
+    def _build_team_profile(
+        self, name_ch: str, name_en: str, hist_key: Optional[str], espn: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        profile: Dict[str, Any] = {
+            "name_ch": name_ch, "name_en": name_en,
+            "elo": round(self.state.elo[hist_key], 0) if hist_key else None,
+            "rank": espn["rank"] if espn else None,
+            "total_teams": espn["total_teams"] if espn else None,
+            "points": espn["points"] if espn else None,
+            "played": espn["played"] if espn else (self.state.matches_played[hist_key] if hist_key else None),
+            "record": f"{espn['wins']}勝 {espn['draws']}和 {espn['losses']}負" if espn else None,
+            "gf_pg": espn["gf_pg"] if espn else None,
+            "ga_pg": espn["ga_pg"] if espn else None,
+            "ppg": espn["ppg"] if espn else None,
+            "avg_corners_for": round(0.5 * (self.state.corn_for_home[hist_key] + self.state.corn_for_away[hist_key]), 1)
+            if (hist_key and self.state.corner_matches[hist_key] >= 3) else None,
+            "recent_form": [],
+            "recent_5_gf": None,
+            "recent_5_ga": None,
+        }
+        if hist_key and self.state.recent[hist_key]:
+            rec = list(self.state.recent[hist_key])[-5:]
+            profile["recent_form"] = [
+                {"res": x["res"], "score": f"{x['gf']}-{x['ga']}", "opponent": x["opponent"], "venue": x["venue"], "date": x["date"]}
+                for x in rec
+            ]
+            profile["recent_5_gf"] = round(sum(x["gf"] for x in rec) / len(rec), 2)
+            profile["recent_5_ga"] = round(sum(x["ga"] for x in rec) / len(rec), 2)
+            if profile["gf_pg"] is None:
+                profile["gf_pg"] = profile["recent_5_gf"]
+                profile["ga_pg"] = profile["recent_5_ga"]
+            if profile["ppg"] is None:
+                profile["ppg"] = round(sum(x["pts"] for x in rec) / len(rec), 2)
+        return profile
+
+    def _generate_cantonese_reasons(
+        self,
+        home_ch: str, away_ch: str, best_pick: Optional[Dict[str, Any]],
+        p_h: float, p_d: float, p_a: float,
+        exp_hg: float, exp_ag: float, exp_corners: float, btts: float,
+        hp: Dict[str, Any], ap: Dict[str, Any], h2h: List[Dict[str, Any]],
+        consensus: Dict[str, Any],
+    ) -> List[str]:
+        reasons: List[str] = []
+        if best_pick:
+            ev = best_pick["ev"]
+            if ev >= 3.0:
+                reasons.append(
+                    f"「{best_pick['selection']}」4 模型集成勝率達 {best_pick['prob']}%，馬會 {best_pick['odds']} 倍屬正值搏率（+{ev}% EV），兼且「{consensus['label']}」。"
+                )
+            elif ev >= -2.5:
+                reasons.append(
+                    f"「{best_pick['selection']}」命中率達 {best_pick['prob']}%，對比馬會 {best_pick['odds']} 倍水位合理穩定（{consensus['label']}）。"
+                )
+            else:
+                reasons.append(
+                    f"「{best_pick['selection']}」有 {best_pick['prob']}% 勝出機率，係今場各玩法中風險回報最穩妥嘅選擇。"
+                )
+
+        if not consensus.get("stable", True):
+            reasons.append("留意：多個預測模型對今場意見有分歧，代表賽事變數較大，建議小注或者跳過唔買。")
+
+        if hp.get("rank") and ap.get("rank"):
+            reasons.append(
+                f"聯賽排名：{home_ch}排第 {hp['rank']} 位（場均 {hp['ppg']} 分），{away_ch}排第 {ap['rank']} 位（場均 {ap['ppg']} 分）。"
+            )
+
+        if hp["recent_form"] and ap["recent_form"]:
+            h_w = sum(1 for x in hp["recent_form"] if x["res"] == "W")
+            a_w = sum(1 for x in ap["recent_form"] if x["res"] == "W")
+            reasons.append(
+                f"近 5 場走勢：{home_ch}拎到 {h_w} 勝（場均入 {hp['recent_5_gf']} 失 {hp['recent_5_ga']} 球）；"
+                f"{away_ch}拎到 {a_w} 勝（場均入 {ap['recent_5_gf']} 失 {ap['recent_5_ga']} 球）。"
+            )
+
+        reasons.append(
+            f"模型推算預期比數 {exp_hg:.2f} : {exp_ag:.2f}，預期總角球約 {exp_corners:.1f} 個，兩隊都有波入機率 {btts*100:.0f}%。"
+        )
+
+        if h2h:
+            last = h2h[0]
+            reasons.append(f"上次對賽（{last['date']}）：{last['home']} {last['fthg']}-{last['ftag']} {last['away']}。")
+
+        return reasons[:5]
+
+
+def _invert_handicap_str(cond: str) -> str:
+    parts = [p.strip() for p in cond.split("/") if p.strip()]
+    inv = []
+    for p in parts:
+        try:
+            v = -float(p)
+            inv.append("0.0" if abs(v) < 1e-9 else (f"+{v:.1f}" if v > 0 else f"{v:.1f}"))
+        except ValueError:
+            inv.append(p)
+    return "/".join(inv)

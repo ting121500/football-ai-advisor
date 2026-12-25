@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>足智彩 AI 心水分析 | HKJC 球賽數據推介</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="logo-mark">AI</div>
+      <div>
+        <h1 class="brand-title">足智彩 AI 心水分析</h1>
+        <p class="brand-sub" id="statusLine">正在連線馬會即時賽事同 4 模型 ML 數據庫...</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn btn-gold" id="btnTopPicks" type="button">今日精選重心</button>
+      <button class="btn btn-emerald" id="btnParlays" type="button">智能過關組合</button>
+      <button class="btn btn-secondary" id="btnRefresh" type="button">更新馬會賠率</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left Column: HKJC Match Picker -->
+    <aside class="sidebar">
+      <div class="sidebar-controls">
+        <div class="search-wrap">
+          <input
+            type="text"
+            id="searchInput"
+            placeholder="搜尋球隊、聯賽或編號 (如 FB1105)..."
+            autocomplete="off"
+          />
+        </div>
+        <div class="league-pills" id="leaguePills">
+          <button class="pill active" data-league="ALL">全部賽事</button>
+        </div>
+      </div>
+
+      <div class="match-list-header">
+        <span id="matchCountText">載入賽事中...</span>
+        <span class="hint-text">撳任何一場睇 7 玩法分析</span>
+      </div>
+
+      <div class="match-list" id="matchList">
+        <div class="loading-box">正在讀取香港賽馬會球賽資料...</div>
+      </div>
+    </aside>
+
+    <!-- Right Column: Analysis / Top Picks / Parlays -->
+    <section class="content" id="contentPane">
+      <div class="loading-box" id="initialLoader">
+        正在以 4 模型集成 ML 掃描馬會全線賽事，揀選今日最高信心推介...
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer-note">
+    資料來源：香港賽馬會 7 大即時盤口、3 季真實歷史賽事（含半場及角球數據）與即時聯賽積分榜。所有建議均由 4 模型機器學習集成與機率校準推算，足球賽果存在變數，請理性參考、量力而為。
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: hkjc-football-advisor
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: 8080
