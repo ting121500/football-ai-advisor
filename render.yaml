@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: hkjc-football-advisor
+    name: football-ai-advisor
     runtime: docker
     region: singapore
     plan: free

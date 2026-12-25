@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="HKJC Football AI Advisor",
+    title="Football AI Advisor",
     version="2.0.0",
     lifespan=lifespan,
 )
