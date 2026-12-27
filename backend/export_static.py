@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
-from .data_fetcher import data_hub, is_match_ended, is_match_started
+from .data_fetcher import ESPN_LEAGUES, ESPN_WOMENS_LEAGUES, data_hub, is_match_ended, is_match_started
 from .news_intel import news_engine
 from .predictor import FootballPredictorEngine
 from .tracker import OddsMovementTracker, PredictionTracker
@@ -225,6 +225,8 @@ async def export_all() -> Dict[str, Any]:
             "homeTeam": m["homeTeam"],
             "awayTeam": m["awayTeam"],
             "tournament": m["tournament"],
+            "espn_slug": ESPN_LEAGUES.get(((m.get("tournament") or {}).get("code") or "").upper())
+            or ESPN_WOMENS_LEAGUES.get(((m.get("tournament") or {}).get("code") or "").upper()),
             "runningResult": m.get("runningResult"),
             "tier": match_tiers.get(m["id"], "A"),
             "has_news_risk": bool((analyses.get(m["id"]) or {}).get("news_intel", {}).get("has_risk") if (analyses.get(m["id"]) or {}).get("news_intel") else False),

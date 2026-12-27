@@ -22,6 +22,8 @@ const state = {
   staticSnapshot: null,
   lastLoadedMs: 0,
   snapshotFetchedAt: 0,
+  liveScoreCheckedAt: 0,
+  liveScores: {},
   modelInfo: {},
 };
 
@@ -210,9 +212,144 @@ function renderStateBox(title, desc, actionLabel = "", actionId = "") {
   `;
 }
 
+function fmtHktClock(tsSec) {
+  if (!tsSec) return "";
+  const d = new Date(tsSec * 1000);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
 function updateStatusBanner() {
   const updTime = fmtHktTime(state.snapshotFetchedAt);
-  els.statusLine.textContent = updTime ? `v7 · 更新：${updTime}` : "v7";
+  const liveClock = fmtHktClock(state.liveScoreCheckedAt);
+  if (updTime && liveClock) {
+    els.statusLine.textContent = `v7 · 盤口 ${updTime} · 比數 ${liveClock}`;
+  } else {
+    els.statusLine.textContent = updTime ? `v7 · 更新：${updTime}` : "v7";
+  }
+}
+
+function _normTeamKey(name) {
+  return String(name || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\b(fc|cf|sc|ac|afc|club|de|cd|ud|fk|sk|bk|if)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function _teamNameMatches(hkjcEn, espnNames) {
+  const a = _normTeamKey(hkjcEn);
+  if (!a) return false;
+  const aToks = a.split(" ").filter((t) => t.length >= 3);
+  for (const raw of espnNames) {
+    const b = _normTeamKey(raw);
+    if (!b) continue;
+    if (a === b || a.includes(b) || b.includes(a)) return true;
+    if (aToks.length && aToks.every((t) => b.includes(t))) return true;
+  }
+  return false;
+}
+
+function getLiveScoreForMatch(m) {
+  const live = state.liveScores[m.id];
+  if (live) return live;
+  const rr = m.runningResult;
+  if (rr && rr.homeScore !== null && rr.homeScore !== undefined && rr.awayScore !== null && rr.awayScore !== undefined) {
+    return {
+      homeScore: rr.homeScore,
+      awayScore: rr.awayScore,
+      clock: isStartedNow(m) ? "進行中" : "",
+      state: isStartedNow(m) ? "in" : "pre",
+      source: "HKJC",
+    };
+  }
+  return null;
+}
+
+async function refreshLiveScoresFromESPN() {
+  const nowMs = Date.now();
+  // Query ESPN scoreboards for active/soon-to-kickoff leagues (from 30m before kickoff to 4h after)
+  const slugSet = new Set();
+  const candidates = [];
+  for (const m of state.matches) {
+    if (!m.espn_slug) continue;
+    const koMs = parseKickOffMs(m);
+    if (koMs && koMs <= nowMs + 30 * 60 * 1000 && nowMs - koMs <= 4 * 3600 * 1000) {
+      slugSet.add(m.espn_slug);
+      candidates.push(m);
+    }
+  }
+  if (!slugSet.size) {
+    state.liveScoreCheckedAt = Date.now() / 1000;
+    return 0;
+  }
+
+  let matched = 0;
+  const fetches = Array.from(slugSet).map(async (slug) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5500);
+    try {
+      const r = await fetch(
+        `https://site.api.espn.com/apis/site/v2/sports/soccer/${encodeURIComponent(slug)}/scoreboard?_t=${Date.now()}`,
+        { cache: "no-store", signal: ctrl.signal }
+      );
+      if (!r.ok) return [];
+      const j = await r.json();
+      return (j.events || []).map((ev) => ({ slug, ev }));
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  const results = await Promise.allSettled(fetches);
+  const eventsBySlug = new Map();
+  for (const res of results) {
+    if (res.status !== "fulfilled") continue;
+    for (const item of res.value) {
+      if (!eventsBySlug.has(item.slug)) eventsBySlug.set(item.slug, []);
+      eventsBySlug.get(item.slug).push(item.ev);
+    }
+  }
+
+  for (const m of candidates) {
+    const evs = eventsBySlug.get(m.espn_slug) || [];
+    for (const ev of evs) {
+      const comp = (ev.competitions || [])[0];
+      const comps = (comp && comp.competitors) || [];
+      const hComp = comps.find((c) => c.homeAway === "home");
+      const aComp = comps.find((c) => c.homeAway === "away");
+      if (!hComp || !aComp) continue;
+      const hNames = [hComp.team?.displayName, hComp.team?.shortDisplayName, hComp.team?.name].filter(Boolean);
+      const aNames = [aComp.team?.displayName, aComp.team?.shortDisplayName, aComp.team?.name].filter(Boolean);
+      if (_teamNameMatches(m.homeTeam?.name_en, hNames) && _teamNameMatches(m.awayTeam?.name_en, aNames)) {
+        const stObj = (comp.status || ev.status || {});
+        const stType = stObj.type || {};
+        const stState = stType.state || "pre"; // "pre" | "in" | "post"
+        if (stState === "in" || stState === "post") {
+          const shortDetail = String(stType.shortDetail || stObj.displayClock || "").trim();
+          let clockLbl = shortDetail;
+          if (stState === "post") clockLbl = "完場";
+          else if (/^HT$/i.test(shortDetail)) clockLbl = "半場";
+          state.liveScores[m.id] = {
+            homeScore: hComp.score ?? "0",
+            awayScore: aComp.score ?? "0",
+            clock: clockLbl || "進行中",
+            state: stState,
+            source: "ESPN",
+          };
+          matched += 1;
+        }
+        break;
+      }
+    }
+  }
+
+  state.liveScoreCheckedAt = Date.now() / 1000;
+  return matched;
 }
 
 async function fetchStaticSnapshot() {
@@ -223,8 +360,10 @@ async function fetchStaticSnapshot() {
 }
 
 async function fetchMatches(refresh = false) {
+  const prevFetchedAt = state.snapshotFetchedAt || 0;
   els.btnRefresh.disabled = true;
   els.btnRefresh.textContent = "更新中";
+  let feedbackText = "";
   try {
     let data;
     if (IS_LOCAL_API) {
@@ -240,6 +379,18 @@ async function fetchMatches(refresh = false) {
     state.snapshotFetchedAt = data.fetched_at || 0;
     state.lastLoadedMs = Date.now();
 
+    if (!IS_LOCAL_API) {
+      await refreshLiveScoresFromESPN();
+    }
+
+    if (refresh) {
+      if (state.snapshotFetchedAt > prevFetchedAt && prevFetchedAt > 0) {
+        feedbackText = "盤口已更新";
+      } else {
+        feedbackText = "比數已刷新";
+      }
+    }
+
     updateStatusBanner();
     renderLeaguePills();
     renderMatchList();
@@ -254,7 +405,16 @@ async function fetchMatches(refresh = false) {
     document.getElementById("retryMatchesBtn")?.addEventListener("click", () => fetchMatches(true));
   } finally {
     els.btnRefresh.disabled = false;
-    els.btnRefresh.textContent = IS_LOCAL_API ? "更新賠率" : "更新數據";
+    if (feedbackText) {
+      els.btnRefresh.textContent = feedbackText;
+      setTimeout(() => {
+        if (!els.btnRefresh.disabled) {
+          els.btnRefresh.textContent = IS_LOCAL_API ? "更新賠率" : "更新數據";
+        }
+      }, 2200);
+    } else {
+      els.btnRefresh.textContent = IS_LOCAL_API ? "更新賠率" : "更新數據";
+    }
   }
 }
 
@@ -344,7 +504,9 @@ function renderMatchList() {
     .map((m) => {
       const had = m.odds?.HAD;
       const isSelected = m.id === state.selectedMatchId;
-      const isLive = isStartedNow(m, nowMs);
+      const liveScore = getLiveScoreForMatch(m);
+      const isLive = isStartedNow(m, nowMs) || (liveScore && liveScore.state === "in");
+      const isFinishedLive = liveScore && liveScore.state === "post";
       const stateCls = isLive
         ? "state-live"
         : m.tier === "S"
@@ -352,7 +514,13 @@ function renderMatchList() {
         : m.tier === "NO_BET"
         ? "state-nobet"
         : "";
-      const liveTag = isLive ? `<span class="tag tag-accent"><span class="status-dot" aria-hidden="true"></span>進行中</span>` : "";
+      const liveTag = isFinishedLive
+        ? `<span class="tag mono">完場 ${esc(liveScore.homeScore)}-${esc(liveScore.awayScore)}</span>`
+        : liveScore && liveScore.state === "in"
+        ? `<span class="live-score-pill"><span class="status-dot" aria-hidden="true"></span>${esc(liveScore.homeScore)}-${esc(liveScore.awayScore)} · ${esc(liveScore.clock)}</span>`
+        : isLive
+        ? `<span class="tag tag-accent"><span class="status-dot" aria-hidden="true"></span>進行中</span>`
+        : "";
       const sTag = m.tier === "S" ? `<span class="tag tag-amber">S 級</span>` : "";
       const steamTag = m.odds_movement?.has_steam ? `<span class="tag tag-amber">跌水</span>` : "";
       const newsTag = m.has_news_risk ? `<span class="tag tag-danger">新聞警號</span>` : "";
@@ -1143,7 +1311,16 @@ function renderMatchAnalysis(d) {
   const cons = d.consensus || {};
   const st = d.sniper_tier || {};
   const om = d.odds_movement || null;
-  const isLiveNow = isStartedNow(m);
+  const liveScore = getLiveScoreForMatch(m);
+  const isLiveNow = isStartedNow(m) || (liveScore && liveScore.state === "in");
+  const detailLiveBadge =
+    liveScore && liveScore.state === "post"
+      ? `<span class="tag mono">完場比數 ${esc(liveScore.homeScore)} : ${esc(liveScore.awayScore)}</span>`
+      : liveScore && liveScore.state === "in"
+      ? `<span class="live-score-pill"><span class="status-dot" aria-hidden="true"></span>即時 ${esc(liveScore.homeScore)} : ${esc(liveScore.awayScore)} · ${esc(liveScore.clock)}</span>`
+      : isLiveNow
+      ? `<span class="tag tag-accent"><span class="status-dot" aria-hidden="true"></span>進行中</span>`
+      : "";
   const heroTierCls = st.tier === "S" ? "state-s" : st.tier === "NO_BET" ? "state-nobet" : "";
 
   const buildRows = (opts, bestObj, showMain = false) =>
@@ -1463,7 +1640,7 @@ function renderMatchAnalysis(d) {
           <span class="tag mono">${esc(m.frontEndId)}</span>
           <span class="tag">${esc(m.tournament.name_ch)}</span>
           <span class="tag mono">${fmtKickOff(m.kickOffTime)}</span>
-          ${isLiveNow ? `<span class="tag tag-accent"><span class="status-dot" aria-hidden="true"></span>進行中</span>` : ""}
+          ${detailLiveBadge}
         </div>
         <h2 class="detail-title">${esc(m.homeTeam.name_ch)} <span style="color:var(--text-muted);font-weight:400">vs</span> ${esc(m.awayTeam.name_ch)}</h2>
         <div class="detail-sub">${esc(m.homeTeam.name_en)} vs ${esc(m.awayTeam.name_en)}</div>
