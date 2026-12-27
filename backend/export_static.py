@@ -134,6 +134,12 @@ async def export_all() -> Dict[str, Any]:
                         "confidence_pct": an["summary"]["confidence_pct"],
                         "confidence_stars": an["summary"]["confidence_stars"],
                         "confidence_label": an["summary"]["confidence_label"],
+                        "all_factor": {
+                            "score": (an.get("all_factor_verdict") or {}).get("composite_score"),
+                            "pos": (an.get("all_factor_verdict") or {}).get("positive_count", 0),
+                            "risk": (an.get("all_factor_verdict") or {}).get("risk_count", 0),
+                            "action": (an.get("all_factor_verdict") or {}).get("action_label") or "",
+                        },
                         "best_pick": hwp,
                         "top_reason": an["summary"]["reasons"][0] if an["summary"]["reasons"] else "",
                     })
@@ -144,7 +150,8 @@ async def export_all() -> Dict[str, Any]:
                     )
                     cons_bonus = 6.0 if an["consensus"]["stable"] else -12.0
                     steam_bonus = 4.0 if st.get("support_steam") else 0.0
-                    # v7 Win-Rate-First ranking
+                    af_delta = float((an.get("all_factor_verdict") or {}).get("delta_total") or 0.0)
+                    # v7 Win-Rate-First + All-Factor ranking
                     rank_score = (
                         bp["prob"] * 1.20
                         + max(min(bp["ev"], 6.0), -6.0) * 0.90
@@ -152,6 +159,7 @@ async def export_all() -> Dict[str, Any]:
                         + cons_bonus
                         + tier_bonus
                         + steam_bonus
+                        + af_delta * 0.65
                     )
                     top_pick_candidates.append({
                         "rank_score": round(rank_score, 2),
@@ -174,8 +182,14 @@ async def export_all() -> Dict[str, Any]:
                         "confidence_pct": an["summary"]["confidence_pct"],
                         "confidence_stars": an["summary"]["confidence_stars"],
                         "confidence_label": an["summary"]["confidence_label"],
+                        "all_factor": {
+                            "score": (an.get("all_factor_verdict") or {}).get("composite_score"),
+                            "pos": (an.get("all_factor_verdict") or {}).get("positive_count", 0),
+                            "risk": (an.get("all_factor_verdict") or {}).get("risk_count", 0),
+                            "action": (an.get("all_factor_verdict") or {}).get("action_label") or "",
+                        },
                         "best_pick": bp,
-                        "top_reason": an["summary"]["reasons"][0] if an["summary"]["reasons"] else "",
+                        "top_reason": (an.get("all_factor_verdict") or {}).get("one_line_summary") or (an["summary"]["reasons"][0] if an["summary"]["reasons"] else ""),
                     })
         except Exception:
             continue

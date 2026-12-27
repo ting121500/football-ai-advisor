@@ -434,6 +434,7 @@ async function showTopPicks() {
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
               ${state.picksTab === "high_win" ? `<span class="tag tag-accent">高勝率 >= 65%</span>` : tierTagHtml(p.sniper_tier)}
+              ${p.all_factor && p.all_factor.score !== null && p.all_factor.score !== undefined ? `<span class="tag mono">綜合 ${p.all_factor.score} 分</span>` : ""}
               ${p.sniper_tier?.news_risk ? `<span class="tag tag-danger">新聞警號</span>` : ""}
               ${p.odds_movement?.has_steam ? `<span class="tag tag-amber">急跌水</span>` : ""}
               ${p.odds_movement?.has_drift ? `<span class="tag tag-danger">升水異動</span>` : ""}
@@ -1531,6 +1532,37 @@ function renderMatchAnalysis(d) {
             </div>`
           : ""
       }
+
+      ${(() => {
+        const af = d.all_factor_verdict;
+        if (!af || !(af.factors || []).length) return "";
+        const dotCls = { positive: "is-pos", risk: "is-risk", neutral: "is-neu", missing: "is-miss" };
+        const scoreCls = af.composite_score >= 72 ? "tag-accent" : af.risk_count >= 2 ? "tag-danger" : "";
+        const cells = af.factors
+          .map(
+            (f) => `
+            <div class="af-cell ${f.status === "risk" ? "is-risk" : ""}">
+              <span class="af-dot ${dotCls[f.status] || "is-miss"}" aria-hidden="true"></span>
+              <div>
+                <div class="af-cell-lbl">${esc(f.label)}</div>
+                <div class="af-cell-note">${esc(f.note)}</div>
+              </div>
+            </div>`
+          )
+          .join("");
+        return `
+          <div class="af-box" aria-label="全因素綜合拍板評分">
+            <div class="af-head">
+              <div class="af-title">全因素綜合拍板（已核對 ${af.available_count}/8 維度） · ${esc(af.action_label)}</div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <span class="tag ${scoreCls} mono">綜合 ${af.composite_score} / 100</span>
+                <span class="tag mono">${af.positive_count} 利好 · ${af.risk_count} 風險</span>
+              </div>
+            </div>
+            <div class="af-summary">${esc(af.one_line_summary)}</div>
+            <div class="af-grid">${cells}</div>
+          </div>`;
+      })()}
 
       <ul class="reasons-list">
         ${(s.reasons || []).map((r) => `<li>${esc(cleanCopy(r))}</li>`).join("")}

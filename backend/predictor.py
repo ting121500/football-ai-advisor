@@ -31,6 +31,7 @@ from .data_fetcher import (
     best_team_match,
     is_match_ended,
     is_match_started,
+    normalize_team_name,
 )
 
 MAX_GOALS = 8
@@ -2506,20 +2507,65 @@ class FootballPredictorEngine:
         top_scores = sorted(crs_all, key=lambda x: x["prob"], reverse=True)[:4]
         value_scores = sorted([x for x in crs_all if x["odds"] and x["prob"] >= 4.5], key=lambda x: x["ev"] if x["ev"] is not None else -999, reverse=True)[:2]
 
+        fd_lg_for_gate = HKJC_TO_FD_LEAGUE.get(tourn_code) or (self.state.team_league.get(h_hist) if h_hist else None)
+        prof_state = self.state if has_full_hist else (self.espn_state if has_espn_hist else self.state)
+        prof_h_key = h_hist if has_full_hist else (h_espn_hist if has_espn_hist else None)
+        prof_a_key = a_hist if has_full_hist else (a_espn_hist if has_espn_hist else None)
+
+        home_profile = self._build_team_profile(
+            home_ch, home_en, prof_h_key, h_espn, match.get("kickOffTime"),
+            implied_win_pct=round(final_h * 100.0, 1), implied_xg=round(exp_home_goals, 2),
+            rating_state=prof_state, stakes=h_stakes,
+        )
+        away_profile = self._build_team_profile(
+            away_ch, away_en, prof_a_key, a_espn, match.get("kickOffTime"),
+            implied_win_pct=round(final_a * 100.0, 1), implied_xg=round(exp_away_goals, 2),
+            rating_state=prof_state, stakes=a_stakes,
+        )
+        h2h_list = list(reversed(prof_state.h2h.get(tuple(sorted([prof_h_key, prof_a_key])), [])[-5:])) if (prof_h_key and prof_a_key) else []
+        if not h2h_list and espn_sum.get("h2h"):
+            h2h_list = espn_sum["h2h"][:5]
+
         practical = [c for c in candidates if 1.30 <= c["odds"] <= 4.20 and c["prob"] >= 45.0]
         if not practical:
             practical = [c for c in candidates if 1.25 <= c["odds"] <= 4.80 and c["prob"] >= 35.0] or candidates
 
-        # v7 Win-Rate-First Ranking: calibrated hit rate leads; EV capped to stop noisy low-data EV chasing
+        # v7 Win-Rate-First Base Score + Option A All-Factor Decision Engine (8 dimensions)
         ev_cap_hi = 6.0 if data_level == "full_ml" else 3.0
 
-        def _primary_score(c: Dict[str, Any]) -> float:
+        def _base_score(c: Dict[str, Any]) -> float:
             is_main = (c["market"] in ("HAD", "FHA")) or bool(c.get("main"))
             main_bonus = 4.0 if is_main else -2.0
             ev_clamped = float(np.clip(c["ev"], -6.0, ev_cap_hi))
             return (c["prob"] * 1.15) + (ev_clamped * 0.85) + main_bonus
 
-        best_pick = max(practical, key=_primary_score) if practical else None
+        raw_best = max(practical, key=_base_score) if practical else None
+        scored_practical: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
+        for c in practical:
+            af_eval = self._evaluate_all_factors_for_pick(
+                pick=c, home_ch=home_ch, away_ch=away_ch, home_en=home_en, away_en=away_en,
+                data_level=data_level, consensus=consensus_info, odds_movement=odds_movement,
+                intl_comparison=intl_comparison, match_news=match_news,
+                h_stakes=h_stakes, a_stakes=a_stakes,
+                home_profile=home_profile, away_profile=away_profile,
+                h2h_list=h2h_list, league_code=fd_lg_for_gate,
+            )
+            scored_practical.append((_base_score(c) + af_eval["delta_total"], c, af_eval))
+
+        if scored_practical:
+            scored_practical.sort(key=lambda x: x[0], reverse=True)
+            best_pick = scored_practical[0][1]
+            best_af = scored_practical[0][2]
+        else:
+            best_pick = None
+            best_af = None
+
+        switched_from = None
+        if raw_best and best_pick and (
+            raw_best.get("selection") != best_pick.get("selection")
+            or raw_best.get("market") != best_pick.get("market")
+        ):
+            switched_from = raw_best.get("selection")
 
         # Dedicated >= 65% calibrated High-Win-Rate Reference pick (main lines only, odds >= 1.35)
         hw_pool = [
@@ -2541,7 +2587,6 @@ class FootballPredictorEngine:
         if not value_pick and val_pool:
             value_pick = val_pool[0]
 
-        fd_lg_for_gate = HKJC_TO_FD_LEAGUE.get(tourn_code) or (self.state.team_league.get(h_hist) if h_hist else None)
         # Option 1 News Risk Guard: detect negative news against backed side (blocks S-tier without distorting calibrated probs)
         news_risk = False
         news_risk_msg = ""
@@ -2570,23 +2615,22 @@ class FootballPredictorEngine:
             best_pick, data_level, consensus_info, odds_movement,
             league_code=fd_lg_for_gate, news_risk=news_risk,
         )
-        prof_state = self.state if has_full_hist else (self.espn_state if has_espn_hist else self.state)
-        prof_h_key = h_hist if has_full_hist else (h_espn_hist if has_espn_hist else None)
-        prof_a_key = a_hist if has_full_hist else (a_espn_hist if has_espn_hist else None)
+        # All-Factor severe risk downgrade: if >= 2 risk factors and net delta <= -10, downgrade A/S to NO_BET
+        if best_af and best_af["risk_count"] >= 2 and best_af["delta_total"] <= -10.0 and sniper_tier["tier"] != "NO_BET":
+            sniper_tier = {
+                "tier": "NO_BET",
+                "label": "建議觀望 / 跳過",
+                "short_label": "多項風險",
+                "reason": "綜合 8 大因素後出現多項負面警號（總扣分過重），寧缺勿濫建議觀望。",
+                "support_steam": sniper_tier.get("support_steam", False),
+                "adverse_drift": sniper_tier.get("adverse_drift", False),
+                "news_risk": news_risk,
+            }
 
-        home_profile = self._build_team_profile(
-            home_ch, home_en, prof_h_key, h_espn, match.get("kickOffTime"),
-            implied_win_pct=round(final_h * 100.0, 1), implied_xg=round(exp_home_goals, 2),
-            rating_state=prof_state, stakes=h_stakes,
+        all_factor_verdict = self._build_all_factor_verdict(
+            best_pick=best_pick, best_af=best_af, sniper_tier=sniper_tier,
+            switched_from=switched_from,
         )
-        away_profile = self._build_team_profile(
-            away_ch, away_en, prof_a_key, a_espn, match.get("kickOffTime"),
-            implied_win_pct=round(final_a * 100.0, 1), implied_xg=round(exp_away_goals, 2),
-            rating_state=prof_state, stakes=a_stakes,
-        )
-        h2h_list = list(reversed(prof_state.h2h.get(tuple(sorted([prof_h_key, prof_a_key])), [])[-5:])) if (prof_h_key and prof_a_key) else []
-        if not h2h_list and espn_sum.get("h2h"):
-            h2h_list = espn_sum["h2h"][:5]
 
         reasons = self._generate_cantonese_reasons(
             home_ch, away_ch, best_pick, final_h, final_d, final_a,
@@ -2670,6 +2714,7 @@ class FootballPredictorEngine:
             },
             "evidence_checklist": evidence_checklist,
             "model_breakdown": model_breakdown,
+            "all_factor_verdict": all_factor_verdict,
             "consensus": consensus_info,
             "sniper_tier": sniper_tier,
             "odds_movement": odds_movement,
@@ -2915,6 +2960,253 @@ class FootballPredictorEngine:
             "reason": "通過校準勝率與正值搏率門檻，模型共識穩定，可按平注紀律適量參考。"
             + ("（留意：有相關陣容新聞警號，已鎖定不可升上 S 級）" if news_risk else ""),
             "support_steam": support_steam, "adverse_drift": False, "news_risk": news_risk,
+        }
+
+    def _evaluate_all_factors_for_pick(
+        self,
+        pick: Dict[str, Any],
+        home_ch: str,
+        away_ch: str,
+        home_en: str,
+        away_en: str,
+        data_level: str,
+        consensus: Dict[str, Any],
+        odds_movement: Optional[Dict[str, Any]],
+        intl_comparison: Optional[Dict[str, Any]],
+        match_news: Optional[Dict[str, Any]],
+        h_stakes: Optional[Dict[str, Any]],
+        a_stakes: Optional[Dict[str, Any]],
+        home_profile: Dict[str, Any],
+        away_profile: Dict[str, Any],
+        h2h_list: List[Dict[str, Any]],
+        league_code: Optional[str],
+    ) -> Dict[str, Any]:
+        """Score a candidate pick across 8 real-data dimensions without distorting calibrated probabilities."""
+        mk = pick.get("market") or ""
+        side = pick.get("code") or pick.get("side") or ""
+        prob = float(pick.get("prob") or 0.0)
+        ev = float(pick.get("ev") or 0.0)
+        factors: List[Dict[str, Any]] = []
+
+        # 1. ML v7 Calibrated Prob + EV
+        if prob >= 60.0 and ev >= 1.5:
+            f1_st, f1_d, f1_n = "positive", 4.0, f"勝率 {prob:.1f}% 且正 EV +{ev:.1f}%"
+        elif prob >= 56.0 and ev >= 0.0:
+            f1_st, f1_d, f1_n = "positive", 2.0, f"達校準門檻 ({prob:.1f}% / EV +{ev:.1f}%)"
+        elif ev < -3.0 or prob < 50.0:
+            f1_st, f1_d, f1_n = "risk", -4.0, f"勝率/值搏偏弱 ({prob:.1f}% / EV {ev:+.1f}%)"
+        else:
+            f1_st, f1_d, f1_n = "neutral", 0.0, f"勝率 {prob:.1f}% · EV {ev:+.1f}%"
+        factors.append({"key": "ml_prob", "label": "模型勝率與值搏", "status": f1_st, "delta": f1_d, "note": f1_n})
+
+        # 2. 7-Model Consensus
+        tot_m = int(consensus.get("total") or 2)
+        agr_m = int(consensus.get("agreement") or 0)
+        spr_m = float(consensus.get("spread_pct") or 0.0)
+        if data_level == "full_ml" and agr_m >= tot_m and spr_m <= 8.0:
+            f2_st, f2_d, f2_n = "positive", 5.0, f"{agr_m}/{tot_m} 模型完全一致 (分歧 {spr_m:.1f}%)"
+        elif consensus.get("stable"):
+            f2_st, f2_d, f2_n = "positive", 2.0, f"{agr_m}/{tot_m} 模型共識穩定"
+        else:
+            f2_st, f2_d, f2_n = "risk", -8.0, f"模型分歧較大 ({agr_m}/{tot_m})"
+        factors.append({"key": "consensus", "label": "模型共識度", "status": f2_st, "delta": f2_d, "note": f2_n})
+
+        # 3. Live Odds Movement (Steam / Drift)
+        f3_st, f3_d, f3_n = "missing", 0.0, "暫無顯著賠率異動"
+        if odds_movement:
+            d_pct = 0.0
+            if mk in ("HAD", "HDC") and side in ("H", "D", "A"):
+                d_pct = float((odds_movement.get("had_delta_pct") or {}).get(side, 0.0))
+            elif mk == "HIL":
+                ov_d = float(odds_movement.get("hil_delta_over_pct") or 0.0)
+                d_pct = ov_d if side == "H" else -ov_d
+            if d_pct >= 3.5:
+                f3_st, f3_d, f3_n = "positive", 5.0, f"資金順勢跌水 (+{d_pct:.1f}%)"
+            elif d_pct <= -3.5:
+                f3_st, f3_d, f3_n = "risk", -10.0, f"臨場升水背馳 ({d_pct:.1f}%)"
+            else:
+                f3_st, f3_d, f3_n = "neutral", 0.0, "盤口水位平穩"
+        factors.append({"key": "odds_flow", "label": "臨場資金流", "status": f3_st, "delta": f3_d, "note": f3_n})
+
+        # 4. International Sharp Odds Edge (DraftKings vs HKJC)
+        f4_st, f4_d, f4_n = "missing", 0.0, "未匹配國際盤口"
+        if intl_comparison:
+            if mk in ("HAD", "HDC") and side in ("H", "A"):
+                edge = float(intl_comparison.get("hkjc_edge_H" if side == "H" else "hkjc_edge_A") or 0.0)
+                prov = intl_comparison.get("provider") or "國際盤"
+                if edge >= 2.0:
+                    f4_st, f4_d, f4_n = "positive", 4.0, f"優於 {prov} (+{edge:.1f}%)"
+                elif edge <= -3.0:
+                    f4_st, f4_d, f4_n = "risk", -4.0, f"差於 {prov} ({edge:.1f}%)"
+                else:
+                    f4_st, f4_d, f4_n = "neutral", 0.0, f"與 {prov} 貼近 ({edge:+.1f}%)"
+            else:
+                f4_st, f4_d, f4_n = "neutral", 0.0, "國際主客和已同步"
+        factors.append({"key": "intl_odds", "label": "國際銳盤對比", "status": f4_st, "delta": f4_d, "note": f4_n})
+
+        # 5. 72h News Intelligence
+        f5_st, f5_d, f5_n = "missing", 0.0, "近 72 小時無異常新聞"
+        if match_news and match_news.get("articles"):
+            h_sc = float(match_news.get("home_score") or 0.0)
+            a_sc = float(match_news.get("away_score") or 0.0)
+            h_fl = "、".join(match_news.get("home_flags") or [])
+            a_fl = "、".join(match_news.get("away_flags") or [])
+            if mk in ("HAD", "HDC") and side in ("H", "A"):
+                own_sc, opp_sc = (h_sc, a_sc) if side == "H" else (a_sc, h_sc)
+                own_fl, opp_fl = (h_fl, a_fl) if side == "H" else (a_fl, h_fl)
+                if own_sc <= -0.8:
+                    f5_st, f5_d, f5_n = "risk", -9.0, f"支持方出現{own_fl or '負面新聞'}"
+                elif own_sc >= 0.5:
+                    f5_st, f5_d, f5_n = "positive", 3.0, f"支持方{own_fl or '主力復出'}"
+                elif opp_sc <= -0.8:
+                    f5_st, f5_d, f5_n = "positive", 3.0, f"對手出現{opp_fl or '傷停利好'}"
+                else:
+                    f5_st, f5_d, f5_n = "neutral", 0.0, f"已掃描 {len(match_news['articles'])} 篇新聞無警號"
+            elif mk == "HIL":
+                if h_sc <= -1.0 or a_sc <= -1.0:
+                    f5_st, f5_d, f5_n = "risk", -4.0, "球隊有重要傷停變數"
+                else:
+                    f5_st, f5_d, f5_n = "neutral", 0.0, f"已掃描 {len(match_news['articles'])} 篇新聞"
+            else:
+                f5_st, f5_d, f5_n = "neutral", 0.0, f"已掃描 {len(match_news['articles'])} 篇新聞"
+        factors.append({"key": "news", "label": "賽前新聞情報", "status": f5_st, "delta": f5_d, "note": f5_n})
+
+        # 6. Standings Stakes & Fixture Fatigue
+        f6_st, f6_d, f6_n = "missing", 0.0, "無戰意/體能差異資料"
+        if h_stakes or a_stakes or home_profile.get("rest_days") is not None:
+            st_diff = float((h_stakes or {}).get("score", 0.0)) - float((a_stakes or {}).get("score", 0.0))
+            hr = home_profile.get("rest_days")
+            ar = away_profile.get("rest_days")
+            rest_diff = (float(hr) - float(ar)) if (hr is not None and ar is not None) else 0.0
+            if mk in ("HAD", "HDC") and side in ("H", "A"):
+                sgn = 1.0 if side == "H" else -1.0
+                adv = sgn * st_diff + (0.25 if sgn * rest_diff >= 2.0 else (-0.25 if sgn * rest_diff <= -2.0 else 0.0))
+                if adv >= 0.35:
+                    f6_st, f6_d, f6_n = "positive", 3.0, "戰意或休息天數佔優"
+                elif adv <= -0.35:
+                    f6_st, f6_d, f6_n = "risk", -4.0, "戰意較弱或體能較緊"
+                else:
+                    f6_st, f6_d, f6_n = "neutral", 0.0, "雙方戰意與體能相若"
+            else:
+                f6_st, f6_d, f6_n = "neutral", 0.0, "雙方戰意已計入入球模型"
+        factors.append({"key": "stakes", "label": "戰意與體能", "status": f6_st, "delta": f6_d, "note": f6_n})
+
+        # 7. Head-to-Head (H2H) Tendency
+        f7_st, f7_d, f7_n = "missing", 0.0, "暫無近期對賽紀錄"
+        if len(h2h_list) >= 2:
+            if mk in ("HAD", "HDC") and side in ("H", "A"):
+                target_norm = normalize_team_name(home_en if side == "H" else away_en)
+                wins_h2h = losses_h2h = 0
+                for g in h2h_list:
+                    hg_g, ag_g = int(g.get("fthg", 0)), int(g.get("ftag", 0))
+                    hn = normalize_team_name(str(g.get("home") or ""))
+                    is_t_home = bool(target_norm and (target_norm in hn or hn in target_norm))
+                    if is_t_home:
+                        if hg_g > ag_g:
+                            wins_h2h += 1
+                        elif hg_g < ag_g:
+                            losses_h2h += 1
+                    else:
+                        if ag_g > hg_g:
+                            wins_h2h += 1
+                        elif ag_g < hg_g:
+                            losses_h2h += 1
+                if wins_h2h >= 2 and wins_h2h > losses_h2h:
+                    f7_st, f7_d, f7_n = "positive", 2.0, f"近 {len(h2h_list)} 次交鋒佔優 ({wins_h2h}勝{losses_h2h}負)"
+                elif losses_h2h >= 2 and losses_h2h > wins_h2h:
+                    f7_st, f7_d, f7_n = "risk", -2.0, f"近 {len(h2h_list)} 次交鋒偏輸蝕 ({wins_h2h}勝{losses_h2h}負)"
+                else:
+                    f7_st, f7_d, f7_n = "neutral", 0.0, f"近 {len(h2h_list)} 次交鋒勢均力敵"
+            elif mk == "HIL":
+                avg_g = sum(int(g.get("fthg", 0)) + int(g.get("ftag", 0)) for g in h2h_list) / len(h2h_list)
+                try:
+                    ln_v = float(str(pick.get("line") or "2.5").split("/")[0])
+                except ValueError:
+                    ln_v = 2.5
+                if (side == "H" and avg_g >= ln_v + 0.4) or (side == "L" and avg_g <= ln_v - 0.4):
+                    f7_st, f7_d, f7_n = "positive", 2.0, f"對賽場均 {avg_g:.1f} 球配合方向"
+                elif (side == "H" and avg_g <= ln_v - 0.5) or (side == "L" and avg_g >= ln_v + 0.5):
+                    f7_st, f7_d, f7_n = "risk", -2.0, f"對賽場均 {avg_g:.1f} 球與方向相反"
+                else:
+                    f7_st, f7_d, f7_n = "neutral", 0.0, f"對賽場均 {avg_g:.1f} 球"
+            else:
+                f7_st, f7_d, f7_n = "neutral", 0.0, f"參考近 {len(h2h_list)} 次交鋒"
+        factors.append({"key": "h2h", "label": "對賽往績", "status": f7_st, "delta": f7_d, "note": f7_n})
+
+        # 8. League Predictability Skill Tier
+        f8_st, f8_d, f8_n = "missing", 0.0, "非主回測聯賽"
+        lg_info = (self.backtest_report.get("league_skill") or {}).get(league_code or "")
+        if lg_info:
+            lt = lg_info.get("tier") or "B"
+            hc_h = lg_info.get("high_conf_hit_rate")
+            if lt == "A":
+                f8_st, f8_d, f8_n = "positive", 3.0, f"Tier A 高可預測聯賽{f' ({hc_h}%)' if hc_h else ''}"
+            elif lt == "C":
+                f8_st, f8_d, f8_n = "risk", -5.0, "Tier C 高波動聯賽 (禁 S 級)"
+            else:
+                f8_st, f8_d, f8_n = "neutral", 0.0, "Tier B 標準聯賽"
+        factors.append({"key": "league", "label": "聯賽可預測性", "status": f8_st, "delta": f8_d, "note": f8_n})
+
+        delta_total = round(sum(float(f["delta"]) for f in factors), 1)
+        pos_cnt = sum(1 for f in factors if f["status"] == "positive")
+        risk_cnt = sum(1 for f in factors if f["status"] == "risk")
+        avail_cnt = sum(1 for f in factors if f["status"] != "missing")
+        return {
+            "delta_total": delta_total,
+            "positive_count": pos_cnt,
+            "risk_count": risk_cnt,
+            "available_count": avail_cnt,
+            "factors": factors,
+        }
+
+    @staticmethod
+    def _build_all_factor_verdict(
+        best_pick: Optional[Dict[str, Any]],
+        best_af: Optional[Dict[str, Any]],
+        sniper_tier: Dict[str, Any],
+        switched_from: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        if not best_pick or not best_af:
+            return None
+        prob = float(best_pick.get("prob") or 50.0)
+        ev = float(best_pick.get("ev") or 0.0)
+        delta = float(best_af.get("delta_total") or 0.0)
+        comp = int(np.clip(round(54.0 + (prob - 50.0) * 0.90 + np.clip(ev, -6.0, 8.0) * 0.85 + delta * 1.15), 18, 96))
+        tier = sniper_tier.get("tier") or "NO_BET"
+
+        if tier == "NO_BET":
+            action = "綜合評估後建議跳過"
+        elif tier == "S" and comp >= 75:
+            action = "全因素高度一致，優先關注"
+        elif comp >= 68 and best_af["risk_count"] == 0:
+            action = "綜合指標正面，適量平注參考"
+        else:
+            action = "存在部分變數，審慎小注參考"
+
+        pos_notes = [f["label"] for f in best_af["factors"] if f["status"] == "positive"][:3]
+        risk_notes = [f["note"] for f in best_af["factors"] if f["status"] == "risk"][:2]
+
+        parts: List[str] = []
+        if switched_from:
+            parts.append(f"原首選「{switched_from}」受負面因素扣分，綜合 8 大維度後改推「{best_pick['selection']}」")
+        if tier == "NO_BET":
+            parts.append(f"綜合 8 維度評分 {comp}/100，未達嚴格落注門檻，建議保留本金觀望")
+        else:
+            pos_str = "、".join(pos_notes) if pos_notes else "校準模型基礎"
+            parts.append(f"獲得 {pos_str} 支持（{best_af['positive_count']} 利好 / {best_af['risk_count']} 風險）")
+        if risk_notes:
+            parts.append(f"留意風險：{'；'.join(risk_notes)}")
+
+        return {
+            "composite_score": comp,
+            "action_label": action,
+            "one_line_summary": "。".join(parts) + "。",
+            "switched_from": switched_from,
+            "delta_total": delta,
+            "positive_count": best_af["positive_count"],
+            "risk_count": best_af["risk_count"],
+            "available_count": best_af["available_count"],
+            "factors": best_af["factors"],
         }
 
     def _compute_confidence(self, best_pick: Optional[Dict[str, Any]], data_level: str, consensus: Dict[str, Any]) -> Dict[str, Any]:

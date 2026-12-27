@@ -1727,10 +1727,103 @@ input {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .af-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .audit-bar {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+/* All-Factor 8-Dimension Verdict Scorecard */
+.af-box {
+  margin-top: 16px;
+  padding: 14px 16px;
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+
+.af-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.af-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.af-summary {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+  margin-bottom: 12px;
+}
+
+.af-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.af-cell {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+
+.af-cell.is-risk {
+  border-color: var(--danger);
+}
+
+.af-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+
+.af-dot.is-pos {
+  background-color: var(--accent);
+}
+
+.af-dot.is-risk {
+  background-color: var(--danger);
+}
+
+.af-dot.is-neu {
+  background-color: var(--text-muted);
+}
+
+.af-dot.is-miss {
+  background-color: var(--border-strong);
+}
+
+.af-cell-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.af-cell-note {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  line-height: 1.35;
 }
 
 /* Credibility & Transparency Components (Modules 1-3) */
