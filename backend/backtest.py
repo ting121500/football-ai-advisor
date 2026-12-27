@@ -425,7 +425,7 @@ def run_multi_market_backtest(
             "overall_hit_rate": round(float(np.mean(h_test)) * 100.0, 1),
             "overall_roi_pct": round(float(np.mean(prof_test)) * 100.0, 1) if prof_test is not None else None,
             "buckets": buckets,
-            "calibration_bins": build_calibration_bins(p_test, h_test),
+            "calibration_bins": build_calibration_bins(p_test_cal, h_test),
             "selectivity_curve": curve,
             "allow_in_top_picks": allow_top,
             "s_tier_min_prob": round(s_min * 100.0, 1),
