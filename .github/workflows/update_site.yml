@@ -30,21 +30,21 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Restore weekly 8-season dataset, ESPN history, and trained v6 ML weights
+      - name: Restore weekly 8-season dataset, ESPN history, and trained v7 ML weights
         uses: actions/cache@v4
         with:
           path: |
-            data_cache/fd_historical_v4.json.gz
+            data_cache/fd_historical_v5.json.gz
             data_cache/espn_history_v6.json.gz
-            data_cache/ml_ensemble_v6.npz
-            data_cache/ml_ensemble_v6.json
-            data_cache/calibration_v6.json
-          key: ml-v6-${{ steps.week.outputs.key }}-${{ hashFiles('backend/predictor.py', 'backend/data_fetcher.py', 'backend/tracker.py', 'backend/backtest.py') }}
+            data_cache/ml_ensemble_v7.npz
+            data_cache/ml_ensemble_v7.json
+            data_cache/calibration_v7.json
+          key: ml-v7-${{ steps.week.outputs.key }}-${{ hashFiles('backend/predictor.py', 'backend/data_fetcher.py', 'backend/tracker.py', 'backend/backtest.py') }}
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Fetch live odds, run calibrated v6 ML ensemble, settle results, and export docs snapshot
+      - name: Fetch live odds, run calibrated v7 ML ensemble, settle results, and export docs snapshot
         run: python -m backend.export_static
 
       - name: Commit updated snapshot to GitHub Pages

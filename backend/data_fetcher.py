@@ -724,6 +724,7 @@ class FootballDataHub:
         self.espn_standings_by_league: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.espn_womens_standings: Dict[str, Dict[str, Any]] = {}
         self.espn_team_forms: Dict[str, List[Dict[str, Any]]] = {}  # key: f"{espn_slug}:{team_id}"
+        self.espn_match_summaries: Dict[str, Dict[str, Any]] = {}  # key: hkjc match_id
         self._initialized: bool = False
         self._lock = asyncio.Lock()
 
@@ -883,7 +884,7 @@ class FootballDataHub:
             }
 
     async def load_historical_data(self, max_age_hours: float = 24.0) -> int:
-        cache_file = CACHE_DIR / "fd_historical_v4.json.gz"
+        cache_file = CACHE_DIR / "fd_historical_v5.json.gz"
         if cache_file.exists():
             age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
             if age_hours < max_age_hours:
@@ -1052,6 +1053,24 @@ class FootballDataHub:
                     ast = _parse_float(row.get("AST"))
                     hs = _parse_float(row.get("HS"))
                     as_ = _parse_float(row.get("AS"))
+                    hf = _parse_float(row.get("HF"))
+                    af = _parse_float(row.get("AF"))
+                    hy = _parse_float(row.get("HY"))
+                    ay = _parse_float(row.get("AY"))
+                    hr = _parse_float(row.get("HR"))
+                    ar = _parse_float(row.get("AR"))
+                    referee = (row.get("Referee") or "").strip() or None
+
+                    # v7: Opening vs Closing odds + Pinnacle sharp vs Market Avg odds
+                    p_oh = self._first_valid(_parse_float(row.get("PSH")), _parse_float(row.get("PH")))
+                    p_od = self._first_valid(_parse_float(row.get("PSD")), _parse_float(row.get("PD")))
+                    p_oa = self._first_valid(_parse_float(row.get("PSA")), _parse_float(row.get("PA")))
+                    avg_oh = self._first_valid(_parse_float(row.get("AvgH")), _parse_float(row.get("B365H")))
+                    avg_od = self._first_valid(_parse_float(row.get("AvgD")), _parse_float(row.get("B365D")))
+                    avg_oa = self._first_valid(_parse_float(row.get("AvgA")), _parse_float(row.get("B365A")))
+                    cl_oh = self._first_valid(_parse_float(row.get("PSCH")), _parse_float(row.get("AvgCH")), _parse_float(row.get("B365CH")))
+                    cl_od = self._first_valid(_parse_float(row.get("PSCD")), _parse_float(row.get("AvgCD")), _parse_float(row.get("B365CD")))
+                    cl_oa = self._first_valid(_parse_float(row.get("PSCA")), _parse_float(row.get("AvgCA")), _parse_float(row.get("B365CA")))
 
                     rows.append({
                         "season": season,
@@ -1073,6 +1092,13 @@ class FootballDataHub:
                         "ast": ast,
                         "hs": hs,
                         "as": as_,
+                        "hf": int(hf) if hf is not None else None,
+                        "af": int(af) if af is not None else None,
+                        "hy": int(hy) if hy is not None else None,
+                        "ay": int(ay) if ay is not None else None,
+                        "hr": int(hr) if hr is not None else None,
+                        "ar": int(ar) if ar is not None else None,
+                        "referee": referee,
                         "oh": oh,
                         "od": od,
                         "oa": oa,
@@ -1081,6 +1107,9 @@ class FootballDataHub:
                         "ah_line": ah_line,
                         "ah_oh": ah_oh,
                         "ah_oa": ah_oa,
+                        "p_oh": p_oh, "p_od": p_od, "p_oa": p_oa,
+                        "avg_oh": avg_oh, "avg_od": avg_od, "avg_oa": avg_oa,
+                        "cl_oh": cl_oh, "cl_od": cl_od, "cl_oa": cl_oa,
                     })
                 return rows
             except Exception:
@@ -1484,6 +1513,260 @@ class FootballDataHub:
         except Exception:
             pass
         return out
+
+    def compute_stakes_proxy(
+        self, espn_rec: Optional[Dict[str, Any]], tourn_code: str
+    ) -> Optional[Dict[str, Any]]:
+        """Compute title/Europe/relegation stakes motivation proxy from live ESPN league standings."""
+        if not espn_rec or not espn_rec.get("total_teams") or not espn_rec.get("played"):
+            return None
+        code = (tourn_code or espn_rec.get("league_code") or "").upper()
+        tbl = self.espn_standings_by_league.get(code)
+        if not tbl:
+            return None
+        # Deduplicate teams by team_id
+        unique = {}
+        for rec in tbl.values():
+            tid = rec.get("team_id") or rec.get("display_name")
+            if tid and tid not in unique:
+                unique[tid] = rec
+        ordered = sorted(unique.values(), key=lambda x: x["rank"])
+        n_teams = len(ordered)
+        if n_teams < 8:
+            return None
+
+        total_rounds = max((n_teams - 1) * 2, 20)
+        progress = min(1.0, espn_rec["played"] / total_rounds)
+        pts = espn_rec["points"]
+        rank = espn_rec["rank"]
+
+        top1_pts = ordered[0]["points"]
+        top4_pts = ordered[min(3, n_teams - 1)]["points"]
+        rel_idx = max(n_teams - 3, 1)
+        rel_pts = ordered[rel_idx]["points"]
+
+        gap_top1 = top1_pts - pts
+        gap_top4 = top4_pts - pts
+        gap_rel = pts - rel_pts
+
+        # Late-season urgency multiplier (stronger after 40% of season played)
+        urgency = 0.4 + 0.6 * progress
+        if rank <= 2 or gap_top1 <= 5:
+            score = round(0.85 * urgency, 2)
+            label = "爭冠關鍵"
+        elif rank <= 6 and gap_top4 <= 5:
+            score = round(0.65 * urgency, 2)
+            label = "搶歐戰席位"
+        elif rank >= n_teams - 4 or gap_rel <= 5:
+            score = round(0.75 * urgency, 2)
+            label = "護級搶分"
+        else:
+            score = round(0.15 * urgency, 2)
+            label = "中游平穩"
+
+        return {
+            "score": score,
+            "label": label,
+            "season_progress_pct": round(progress * 100.0, 0),
+            "gap_top1": gap_top1,
+            "gap_rel": gap_rel,
+        }
+
+    async def hydrate_espn_summaries_for_matches(
+        self, matches: List[Dict[str, Any]], max_age_hours: float = 2.0
+    ) -> int:
+        """
+        Fetch live ESPN match summaries (Bet 365 / DraftKings odds, starting lineups when published,
+        and season-series H2H) for active HKJC matches whose league is tracked on ESPN.
+        """
+        cache_file = CACHE_DIR / "espn_summaries_v7.json"
+        now = time.time()
+        if cache_file.exists():
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(cached, dict):
+                    # Keep entries fetched within max_age_hours
+                    self.espn_match_summaries = {
+                        k: v for k, v in cached.items()
+                        if isinstance(v, dict) and (now - float(v.get("_fetched_at", 0))) < max_age_hours * 3600
+                    }
+            except Exception:
+                pass
+
+        # Group active matches by ESPN slug (only fetch those not freshly cached)
+        by_slug: Dict[str, List[Dict[str, Any]]] = {}
+        for m in matches:
+            mid = str(m.get("id") or "")
+            if not mid or mid in self.espn_match_summaries:
+                continue
+            code = ((m.get("tournament") or {}).get("code") or "").upper()
+            slug = ESPN_LEAGUES.get(code) or ESPN_WOMENS_LEAGUES.get(code)
+            if not slug:
+                continue
+            by_slug.setdefault(slug, []).append(m)
+
+        if not by_slug:
+            return len(self.espn_match_summaries)
+
+        hkt = timezone(timedelta(hours=8))
+        today_hkt = datetime.now(hkt)
+        day_strs = [
+            (today_hkt + timedelta(days=d)).strftime("%Y%m%d")
+            for d in (0, 1)
+        ]
+        sem = asyncio.Semaphore(10)
+        matched_events: List[Tuple[str, str, str]] = []  # (hkjc_mid, slug, espn_event_id)
+
+        async with httpx.AsyncClient(timeout=14.0, follow_redirects=True) as client:
+            async def _fetch_sb(slug: str, day_s: str) -> Tuple[str, List[Dict[str, Any]]]:
+                url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={day_s}&limit=100"
+                async with sem:
+                    try:
+                        r = await client.get(url)
+                        return slug, ((r.json().get("events") or []) if r.status_code == 200 else [])
+                    except Exception:
+                        return slug, []
+
+            sb_results = await asyncio.gather(
+                *[_fetch_sb(s, ds) for s in by_slug.keys() for ds in day_strs],
+                return_exceptions=True,
+            )
+            for item in sb_results:
+                if not isinstance(item, tuple):
+                    continue
+                slug, evs = item
+                if not evs:
+                    continue
+                ev_pairs = []
+                for ev in evs:
+                    comp = (ev.get("competitions") or [{}])[0]
+                    comps = comp.get("competitors") or []
+                    hc = next((c for c in comps if c.get("homeAway") == "home"), None)
+                    ac = next((c for c in comps if c.get("homeAway") == "away"), None)
+                    if not hc or not ac:
+                        continue
+                    hn = normalize_team_name((hc.get("team") or {}).get("displayName") or "")
+                    an = normalize_team_name((ac.get("team") or {}).get("displayName") or "")
+                    ev_pairs.append((str(ev.get("id") or ""), hn, an))
+
+                for m in by_slug.get(slug, []):
+                    mh = (m.get("homeTeam") or {}).get("name_en") or ""
+                    ma = (m.get("awayTeam") or {}).get("name_en") or ""
+                    h_names = [p[1] for p in ev_pairs]
+                    a_names = [p[2] for p in ev_pairs]
+                    best_h = best_team_match(mh, h_names, min_score=0.72)
+                    best_a = best_team_match(ma, a_names, min_score=0.72)
+                    if best_h and best_a:
+                        for eid, hn, an in ev_pairs:
+                            if hn == best_h and an == best_a and eid:
+                                matched_events.append((str(m["id"]), slug, eid))
+                                break
+
+            async def _fetch_summary(mid: str, slug: str, eid: str) -> None:
+                url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/summary?event={eid}"
+                async with sem:
+                    try:
+                        r = await client.get(url)
+                        if r.status_code != 200:
+                            return
+                        sd = r.json()
+                        parsed = _parse_espn_summary(sd)
+                        parsed["_fetched_at"] = round(now, 1)
+                        parsed["espn_event_id"] = eid
+                        self.espn_match_summaries[mid] = parsed
+                    except Exception:
+                        pass
+
+            if matched_events:
+                await asyncio.gather(*[_fetch_summary(mid, slug, eid) for mid, slug, eid in matched_events], return_exceptions=True)
+
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(self.espn_match_summaries, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        except Exception:
+            pass
+        return len(self.espn_match_summaries)
+
+
+def american_to_decimal(ml: Any) -> Optional[float]:
+    """Convert American moneyline odds (e.g. -155 -> 1.65, +400 -> 5.00) to decimal odds."""
+    val = _parse_float(ml)
+    if val is None or val == 0:
+        return None
+    if val > 0:
+        return round(1.0 + val / 100.0, 2)
+    return round(1.0 + 100.0 / abs(val), 2)
+
+
+def _parse_espn_summary(sd: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract Bet 365 / DraftKings odds, starting lineups (when available), and H2H from ESPN summary."""
+    intl_odds: List[Dict[str, Any]] = []
+    for o in (sd.get("odds") or [])[:3]:
+        prov = (o.get("provider") or {}).get("name") or "International"
+        h_ml = (o.get("homeTeamOdds") or {}).get("moneyLine")
+        a_ml = (o.get("awayTeamOdds") or {}).get("moneyLine")
+        d_ml = (o.get("drawOdds") or {}).get("moneyLine")
+        h_dec = american_to_decimal(h_ml)
+        a_dec = american_to_decimal(a_ml)
+        d_dec = american_to_decimal(d_ml)
+        ou_line = _parse_float(o.get("overUnder"))
+        if h_dec or a_dec or ou_line:
+            entry: Dict[str, Any] = {
+                "provider": prov,
+                "H": h_dec,
+                "D": d_dec,
+                "A": a_dec,
+                "over_under": ou_line,
+            }
+            if h_dec and d_dec and a_dec and h_dec > 1.0 and d_dec > 1.0 and a_dec > 1.0:
+                inv = [1.0 / h_dec, 1.0 / d_dec, 1.0 / a_dec]
+                s = sum(inv)
+                entry["prob_H"] = round((inv[0] / s) * 100.0, 1)
+                entry["prob_D"] = round((inv[1] / s) * 100.0, 1)
+                entry["prob_A"] = round((inv[2] / s) * 100.0, 1)
+            intl_odds.append(entry)
+
+    # Starting lineups (populated ~60 min before kickoff)
+    lineups: Dict[str, List[str]] = {"home": [], "away": []}
+    for r_obj in (sd.get("rosters") or []):
+        ha = (r_obj.get("homeAway") or "").lower()
+        if ha not in ("home", "away"):
+            continue
+        starters = []
+        for pl in (r_obj.get("roster") or []):
+            if pl.get("starter"):
+                nm = (pl.get("athlete") or {}).get("displayName") or ""
+                if nm:
+                    starters.append(nm)
+        if starters:
+            lineups[ha] = starters[:11]
+
+    # Season-series / H2H games if present
+    h2h: List[Dict[str, Any]] = []
+    for ss in (sd.get("seasonseries") or []):
+        for ev in (ss.get("events") or [])[:5]:
+            comps = ev.get("competitors") or []
+            hc = next((c for c in comps if c.get("homeAway") == "home"), None)
+            ac = next((c for c in comps if c.get("homeAway") == "away"), None)
+            if not hc or not ac:
+                continue
+            hg = _parse_float(hc.get("score"))
+            ag = _parse_float(ac.get("score"))
+            if hg is None or ag is None:
+                continue
+            h2h.append({
+                "date": (ev.get("date") or "")[:10],
+                "home": (hc.get("team") or {}).get("displayName") or "",
+                "away": (ac.get("team") or {}).get("displayName") or "",
+                "fthg": int(hg),
+                "ftag": int(ag),
+            })
+
+    return {
+        "intl_odds": intl_odds,
+        "lineups": lineups if (lineups["home"] or lineups["away"]) else None,
+        "h2h": h2h,
+    }
 
 
 data_hub = FootballDataHub()

@@ -11,7 +11,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="適可而止，時刻自律",
-    version="6.0.0",
+    version="7.0.0",
     lifespan=lifespan,
 )
 
@@ -82,7 +82,10 @@ async def list_matches(
     res = await data_hub.get_hkjc_matches(force=refresh)
     all_matches = data_hub.filter_active_matches(res["matches"])
     if refresh and all_matches:
-        await data_hub.hydrate_espn_forms_for_matches(all_matches)
+        await asyncio.gather(
+            data_hub.hydrate_espn_forms_for_matches(all_matches),
+            data_hub.hydrate_espn_summaries_for_matches(all_matches),
+        )
     movements = odds_tracker.update_and_analyze(all_matches)
     for m in all_matches:
         om = movements.get(m["id"])
@@ -173,66 +176,68 @@ async def top_picks(limit: int = Query(8, ge=1, le=20)) -> Dict[str, Any]:
         and not is_match_started(m.get("kickOffTime"), m.get("status"), bool(m.get("inplay")), now_ts=now)
     ]
 
-    def _compute_all() -> List[Dict[str, Any]]:
+    def _compute_all() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         scored = []
+        high_wins = []
         for m in matches:
             try:
                 om = movements.get(m["id"])
                 an = predictor.analyze_match(m, odds_movement=om)
                 bp = an["summary"]["best_pick"]
+                hwp = an["summary"].get("high_win_pick")
+                st = an["sniper_tier"]
+                if hwp and an["data_coverage"]["level"] != "market_model" and an["consensus"]["stable"]:
+                    high_wins.append({
+                        "match_id": m["id"], "frontEndId": m["frontEndId"],
+                        "kickOffTime": m["kickOffTime"], "kickOffTs": m.get("kickOffTs"),
+                        "status": m.get("status"), "tournament": m["tournament"],
+                        "homeTeam": m["homeTeam"], "awayTeam": m["awayTeam"],
+                        "data_badge": an["data_coverage"]["badge"], "consensus": an["consensus"],
+                        "sniper_tier": st,
+                        "odds_movement": {"has_steam": bool(om and om["has_steam"]), "has_drift": bool(om and om["has_drift"]), "alerts": (om or {}).get("alerts", [])[:1]},
+                        "confidence_pct": an["summary"]["confidence_pct"], "confidence_stars": an["summary"]["confidence_stars"],
+                        "confidence_label": an["summary"]["confidence_label"], "best_pick": hwp,
+                        "top_reason": an["summary"]["reasons"][0] if an["summary"]["reasons"] else "",
+                    })
                 if not bp:
                     continue
-                st = an["sniper_tier"]
-                tier_bonus = 28.0 if st["tier"] == "S" else (-32.0 if st["tier"] == "NO_BET" else 0.0)
-                cov_bonus = 10.0 if an["data_coverage"]["level"] == "full_ml" else (
-                    4.0 if an["data_coverage"]["level"] == "espn_stats" else 0.0
+                tier_bonus = 24.0 if st["tier"] == "S" else (-32.0 if st["tier"] == "NO_BET" else 0.0)
+                cov_bonus = 8.0 if an["data_coverage"]["level"] == "full_ml" else (
+                    4.0 if an["data_coverage"]["level"] in ("espn_history", "espn_stats") else 0.0
                 )
                 cons_bonus = 6.0 if an["consensus"]["stable"] else -12.0
-                steam_bonus = 5.0 if st.get("support_steam") else 0.0
+                steam_bonus = 4.0 if st.get("support_steam") else 0.0
                 rank_score = (
-                    an["summary"]["confidence_pct"] * 1.15
-                    + max(min(bp["ev"], 15.0), -8.0) * 1.8
-                    + cov_bonus
-                    + cons_bonus
-                    + tier_bonus
-                    + steam_bonus
+                    bp["prob"] * 1.20
+                    + max(min(bp["ev"], 6.0), -6.0) * 0.90
+                    + cov_bonus + cons_bonus + tier_bonus + steam_bonus
                 )
                 scored.append({
-                    "rank_score": round(rank_score, 2),
-                    "match_id": m["id"],
-                    "frontEndId": m["frontEndId"],
-                    "kickOffTime": m["kickOffTime"],
-                    "kickOffTs": m.get("kickOffTs"),
-                    "status": m.get("status"),
-                    "tournament": m["tournament"],
-                    "homeTeam": m["homeTeam"],
-                    "awayTeam": m["awayTeam"],
-                    "data_badge": an["data_coverage"]["badge"],
-                    "consensus": an["consensus"],
+                    "rank_score": round(rank_score, 2), "match_id": m["id"],
+                    "frontEndId": m["frontEndId"], "kickOffTime": m["kickOffTime"],
+                    "kickOffTs": m.get("kickOffTs"), "status": m.get("status"),
+                    "tournament": m["tournament"], "homeTeam": m["homeTeam"], "awayTeam": m["awayTeam"],
+                    "data_badge": an["data_coverage"]["badge"], "consensus": an["consensus"],
                     "sniper_tier": st,
-                    "odds_movement": {
-                        "has_steam": bool(om and om["has_steam"]),
-                        "has_drift": bool(om and om["has_drift"]),
-                        "alerts": (om or {}).get("alerts", [])[:1],
-                    },
-                    "confidence_pct": an["summary"]["confidence_pct"],
-                    "confidence_stars": an["summary"]["confidence_stars"],
-                    "confidence_label": an["summary"]["confidence_label"],
-                    "best_pick": bp,
+                    "odds_movement": {"has_steam": bool(om and om["has_steam"]), "has_drift": bool(om and om["has_drift"]), "alerts": (om or {}).get("alerts", [])[:1]},
+                    "confidence_pct": an["summary"]["confidence_pct"], "confidence_stars": an["summary"]["confidence_stars"],
+                    "confidence_label": an["summary"]["confidence_label"], "best_pick": bp,
                     "top_reason": an["summary"]["reasons"][0] if an["summary"]["reasons"] else "",
                 })
             except Exception:
                 continue
         scored.sort(key=lambda x: x["rank_score"], reverse=True)
-        # Strict Mode C: only return qualified S/A picks (0 if none meet calibrated bar)
+        high_wins.sort(key=lambda x: (x["best_pick"]["prob"], x["best_pick"]["ev"]), reverse=True)
         qualified = [x for x in scored if x["sniper_tier"]["tier"] != "NO_BET"]
-        return qualified[:limit]
+        return qualified[:limit], high_wins[:12]
 
-    picks = await asyncio.to_thread(_compute_all)
+    picks, high_win_picks = await asyncio.to_thread(_compute_all)
     return {
         "count": len(picks),
         "total_scanned": len(matches),
         "picks": picks,
+        "high_win_count": len(high_win_picks),
+        "high_win_picks": high_win_picks,
     }
 
 

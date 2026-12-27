@@ -34,7 +34,10 @@ async def export_all() -> Dict[str, Any]:
     res = await data_hub.get_hkjc_matches(force=True)
     all_matches = data_hub.filter_active_matches(res["matches"], now_ts=now)
     if all_matches:
-        await data_hub.hydrate_espn_forms_for_matches(all_matches)
+        await asyncio.gather(
+            data_hub.hydrate_espn_forms_for_matches(all_matches),
+            data_hub.hydrate_espn_summaries_for_matches(all_matches),
+        )
 
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     DATA_OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -90,6 +93,7 @@ async def export_all() -> Dict[str, Any]:
 
     analyses: Dict[str, Dict[str, Any]] = {}
     top_pick_candidates: List[Dict[str, Any]] = []
+    high_win_candidates: List[Dict[str, Any]] = []
     match_tiers: Dict[str, str] = {}
 
     for m in all_matches:
@@ -104,16 +108,42 @@ async def export_all() -> Dict[str, Any]:
 
             if m["id"] in upcoming_ids:
                 bp = an["summary"]["best_pick"]
+                hwp = an["summary"].get("high_win_pick")
+                if hwp and an["data_coverage"]["level"] != "market_model" and an["consensus"]["stable"]:
+                    high_win_candidates.append({
+                        "match_id": m["id"],
+                        "frontEndId": m["frontEndId"],
+                        "kickOffTime": m["kickOffTime"],
+                        "kickOffTs": m.get("kickOffTs"),
+                        "status": m.get("status"),
+                        "tournament": m["tournament"],
+                        "homeTeam": m["homeTeam"],
+                        "awayTeam": m["awayTeam"],
+                        "data_badge": an["data_coverage"]["badge"],
+                        "consensus": an["consensus"],
+                        "sniper_tier": st,
+                        "odds_movement": {
+                            "has_steam": bool(om and om["has_steam"]),
+                            "has_drift": bool(om and om["has_drift"]),
+                            "alerts": (om or {}).get("alerts", [])[:1],
+                        },
+                        "confidence_pct": an["summary"]["confidence_pct"],
+                        "confidence_stars": an["summary"]["confidence_stars"],
+                        "confidence_label": an["summary"]["confidence_label"],
+                        "best_pick": hwp,
+                        "top_reason": an["summary"]["reasons"][0] if an["summary"]["reasons"] else "",
+                    })
                 if bp:
-                    tier_bonus = 28.0 if st["tier"] == "S" else (-32.0 if st["tier"] == "NO_BET" else 0.0)
-                    cov_bonus = 10.0 if an["data_coverage"]["level"] == "full_ml" else (
-                        4.0 if an["data_coverage"]["level"] == "espn_stats" else 0.0
+                    tier_bonus = 24.0 if st["tier"] == "S" else (-32.0 if st["tier"] == "NO_BET" else 0.0)
+                    cov_bonus = 8.0 if an["data_coverage"]["level"] == "full_ml" else (
+                        4.0 if an["data_coverage"]["level"] in ("espn_history", "espn_stats") else 0.0
                     )
                     cons_bonus = 6.0 if an["consensus"]["stable"] else -12.0
-                    steam_bonus = 5.0 if st.get("support_steam") else 0.0
+                    steam_bonus = 4.0 if st.get("support_steam") else 0.0
+                    # v7 Win-Rate-First ranking
                     rank_score = (
-                        an["summary"]["confidence_pct"] * 1.15
-                        + max(min(bp["ev"], 15.0), -8.0) * 1.8
+                        bp["prob"] * 1.20
+                        + max(min(bp["ev"], 6.0), -6.0) * 0.90
                         + cov_bonus
                         + cons_bonus
                         + tier_bonus
@@ -147,6 +177,7 @@ async def export_all() -> Dict[str, Any]:
             continue
 
     top_pick_candidates.sort(key=lambda x: x["rank_score"], reverse=True)
+    high_win_candidates.sort(key=lambda x: (x["best_pick"]["prob"], x["best_pick"]["ev"]), reverse=True)
     # Strict Mode C (寧缺勿濫): only export qualified S/A picks; 0 picks if none meet calibrated bar
     qualified_picks = [x for x in top_pick_candidates if x["sniper_tier"]["tier"] != "NO_BET"]
     export_picks = qualified_picks[:20]
@@ -186,10 +217,11 @@ async def export_all() -> Dict[str, Any]:
 
     bt_public = {
         "market_baseline": (predictor.backtest_report or {}).get("market_baseline"),
+        "league_skill": (predictor.backtest_report or {}).get("league_skill"),
         "markets": (predictor.backtest_report or {}).get("markets"),
     }
 
-    # Export top 20 qualified upcoming picks (Mode C: may be 0 if none meet threshold)
+    # Export top 20 qualified upcoming picks (Mode C) + >=65% high-win reference picks
     snapshot = {
         "mode": "cloud_static",
         "source": res["source"],
@@ -203,6 +235,8 @@ async def export_all() -> Dict[str, Any]:
             "count": len(export_picks),
             "total_scanned": len(upcoming),
             "picks": export_picks,
+            "high_win_count": min(12, len(high_win_candidates)),
+            "high_win_picks": high_win_candidates[:12],
         },
         "parlays": parlays_data,
         "tracker": tracker_summary,

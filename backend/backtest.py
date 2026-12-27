@@ -25,7 +25,7 @@ import numpy as np
 from .data_fetcher import CACHE_DIR
 from .tracker import settle_bet
 
-CALIBRATION_PATH = CACHE_DIR / "calibration_v6.json"
+CALIBRATION_PATH = CACHE_DIR / "calibration_v7.json"
 
 
 # ---------------------------------------------------------------------------
@@ -245,11 +245,22 @@ def run_multi_market_backtest(
     rec_hil: List[Tuple[float, float, float, int]] = []
     rec_chl: List[Tuple[float, float, float, int]] = []
 
+    # Per-league out-of-sample predictability scoring (League Skill Gating)
+    lg_buckets: Dict[str, List[Tuple[float, float, float]]] = {}  # lg -> [(nll, hit, top_p)]
+
     for i, m in enumerate(val_matches):
         hg, ag = int(m["fthg"]), int(m["ftag"])
         actual_1x2 = 0 if hg > ag else (1 if hg == ag else 2)
         p_h, p_d, p_a = float(cal_1x2[i, 0]), float(cal_1x2[i, 1]), float(cal_1x2[i, 2])
         p_o25 = float(np.clip(cal_ou25[i], 0.08, 0.92))
+        lg_code = m.get("league") or "OTHER"
+        mlp_row = np.clip(np.array([p_h, p_d, p_a], dtype=float), 1e-12, 1.0)
+        top_idx = int(np.argmax(mlp_row))
+        lg_buckets.setdefault(lg_code, []).append((
+            float(-math.log(mlp_row[actual_1x2])),
+            1.0 if top_idx == actual_1x2 else 0.0,
+            float(mlp_row[top_idx]),
+        ))
 
         oh, od, oa = m.get("oh"), m.get("od"), m.get("oa")
         if oh and od and oa and oh > 1.0 and od > 1.0 and oa > 1.0:
@@ -409,9 +420,37 @@ def run_multi_market_backtest(
         "ml_accuracy_1x2": round(float(np.mean(ml_on_mkt_hits)) * 100.0, 1) if ml_on_mkt_hits else None,
     }
 
+    league_skill: Dict[str, Dict[str, Any]] = {}
+    for lg_code, rows in lg_buckets.items():
+        if len(rows) < 60:
+            continue
+        nlls = np.array([r[0] for r in rows], dtype=float)
+        hits = np.array([r[1] for r in rows], dtype=float)
+        tops = np.array([r[2] for r in rows], dtype=float)
+        ll_lg = round(float(np.mean(nlls)), 4)
+        acc_lg = round(float(np.mean(hits)) * 100.0, 1)
+        hc_mask = tops >= 0.60
+        hc_n = int(np.sum(hc_mask))
+        hc_hit = round(float(np.mean(hits[hc_mask])) * 100.0, 1) if hc_n >= 15 else None
+        if ll_lg <= 1.005 and (hc_hit is None or hc_hit >= 66.0):
+            tier = "A"
+        elif ll_lg <= 1.045:
+            tier = "B"
+        else:
+            tier = "C"
+        league_skill[lg_code] = {
+            "samples": len(rows),
+            "log_loss": ll_lg,
+            "accuracy": acc_lg,
+            "high_conf_samples": hc_n,
+            "high_conf_hit_rate": hc_hit,
+            "tier": tier,
+        }
+
     report = {
-        "version": "v6",
+        "version": "v7",
         "market_baseline": market_baseline,
+        "league_skill": league_skill,
         "markets": {
             "HAD": sum_had,
             "HDC": sum_hdc,
@@ -435,10 +474,13 @@ def run_multi_market_backtest(
     return report
 
 
-def load_calibration_v6() -> Optional[Dict[str, Any]]:
+def load_calibration_v7() -> Optional[Dict[str, Any]]:
     if not CALIBRATION_PATH.exists():
         return None
     try:
         return json.loads(CALIBRATION_PATH.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+load_calibration_v6 = load_calibration_v7

@@ -17,6 +17,7 @@ const state = {
   searchQuery: "",
   selectedMatchId: null,
   activeView: "top_picks",
+  picksTab: "mode_c", // "mode_c" | "high_win"
   topPicks: [],
   staticSnapshot: null,
   lastLoadedMs: 0,
@@ -211,7 +212,7 @@ function renderStateBox(title, desc, actionLabel = "", actionId = "") {
 
 function updateStatusBanner() {
   const updTime = fmtHktTime(state.snapshotFetchedAt);
-  els.statusLine.textContent = updTime ? `v6 · 更新：${updTime}` : "v6";
+  els.statusLine.textContent = updTime ? `v7 · 更新：${updTime}` : "v7";
 }
 
 async function fetchStaticSnapshot() {
@@ -243,7 +244,7 @@ async function fetchMatches(refresh = false) {
     renderLeaguePills();
     renderMatchList();
   } catch (err) {
-    els.statusLine.textContent = "v6 · 連線失敗";
+    els.statusLine.textContent = "v7 · 連線失敗";
     els.matchList.innerHTML = renderStateBox(
       "無法讀取即時賽事",
       err.message || "請檢查網絡連線後再試。",
@@ -413,43 +414,25 @@ async function showTopPicks() {
 
     const nowMs = Date.now();
     const freshPicks = (data.picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 8);
+    const freshHighWin = (data.high_win_picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 10);
     state.topPicks = freshPicks;
 
     const upcomingCount = getActiveMatches().filter((m) => !isStartedNow(m, nowMs)).length;
+    const activeList = state.picksTab === "high_win" ? freshHighWin : freshPicks;
 
-    if (!freshPicks.length) {
-      els.contentPane.innerHTML = renderStateBox(
-        "今日暫無達標精選（寧缺勿濫）",
-        `已掃描 ${upcomingCount} 場未開波賽事，但未有場次同時通過校準勝率（>= 56%）與正值搏率門檻。建議保留本金，或到「揀球賽」查看個別賽事數據。`,
-        "查看全部球賽",
-        "gotoMatchesBtn"
-      );
-      document.getElementById("gotoMatchesBtn")?.addEventListener("click", () => {
-        state.activeView = "matches";
-        syncNavState("matches");
-      });
-      return;
-    }
-
-    els.contentPane.innerHTML = `
-      <div class="section-head">
-        <div>
-          <h2>今日精選高信心重心（<span class="num">${upcomingCount}</span> 場未開波）</h2>
-        </div>
-      </div>
-      <div class="picks-grid">
-        ${freshPicks
-          .map((p) => {
-            const tierCls = p.sniper_tier?.tier === "S" ? "state-s" : "";
-            const steamAlert = cleanCopy(p.odds_movement?.alerts?.[0]?.text || "");
-            return `
+    const renderPickCards = (list) =>
+      list
+        .map((p) => {
+          const tierCls = p.sniper_tier?.tier === "S" ? "state-s" : "";
+          const steamAlert = cleanCopy(p.odds_movement?.alerts?.[0]?.text || "");
+          return `
           <button class="pick-card ${tierCls}" data-id="${esc(p.match_id)}" type="button">
             <div class="pick-meta">
               <span><strong class="mono">${esc(p.frontEndId)}</strong> · ${esc(p.tournament.name_ch)}</span>
               <span class="mono">${fmtKickOff(p.kickOffTime)}</span>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-              ${tierTagHtml(p.sniper_tier)}
+              ${state.picksTab === "high_win" ? `<span class="tag tag-accent">高勝率 >= 65%</span>` : tierTagHtml(p.sniper_tier)}
               ${p.odds_movement?.has_steam ? `<span class="tag tag-amber">急跌水</span>` : ""}
               ${p.odds_movement?.has_drift ? `<span class="tag tag-danger">升水異動</span>` : ""}
             </div>
@@ -461,21 +444,64 @@ async function showTopPicks() {
               </div>
               <div class="pick-odds-col">
                 <div class="pick-odds">${p.best_pick.odds}</div>
-                <div class="pick-prob">勝率 ${p.best_pick.prob}%</div>
+                <div class="pick-prob">校準勝率 ${p.best_pick.prob}%</div>
               </div>
             </div>
             <div class="pick-foot">
-              <span class="num">${esc(p.confidence_label)} · 信心 ${p.confidence_pct}%</span>
+              <span class="num">${esc(p.confidence_label)} · EV ${p.best_pick.ev > 0 ? "+" : ""}${p.best_pick.ev}%</span>
               <span class="tag ${p.consensus?.stable ? "tag-accent" : "tag-danger"}">${esc(cleanCopy(p.consensus?.label || p.data_badge))}</span>
             </div>
             ${steamAlert ? `<div class="pick-alert">${esc(steamAlert)}</div>` : ""}
             <div class="pick-reason">${esc(cleanCopy(p.top_reason))}</div>
           </button>
         `;
-          })
-          .join("")}
+        })
+        .join("");
+
+    const emptyBlock =
+      state.picksTab === "high_win"
+        ? renderStateBox(
+            "暫無 >= 65% 高勝率參考場次",
+            `已掃描 ${upcomingCount} 場未開波賽事，暫未有具歷史數據支撐且校準勝率 >= 65% 嘅 HAD/HIL 場次。`,
+            "查看全部球賽",
+            "gotoMatchesBtn"
+          )
+        : renderStateBox(
+            "今日暫無達標精選（寧缺勿濫）",
+            `已掃描 ${upcomingCount} 場未開波賽事，但未有場次同時通過校準勝率（>= 56%）與正值搏率門檻。你可以切換睇「高勝率參考 (>= 65%)」或保留本金。`,
+            freshHighWin.length ? `睇高勝率參考 (${freshHighWin.length} 場)` : "查看全部球賽",
+            freshHighWin.length ? "switchHighWinBtn" : "gotoMatchesBtn"
+          );
+
+    els.contentPane.innerHTML = `
+      <div class="section-head">
+        <div>
+          <h2>今日精選高信心重心（<span class="num">${upcomingCount}</span> 場未開波）</h2>
+        </div>
+        <div class="desktop-nav" style="display:flex" role="tablist" aria-label="精選模式切換">
+          <button class="nav-tab ${state.picksTab === "mode_c" ? "is-active" : ""}" id="tabModeC" type="button" role="tab" aria-selected="${state.picksTab === "mode_c"}">正值搏精選 (${freshPicks.length})</button>
+          <button class="nav-tab ${state.picksTab === "high_win" ? "is-active" : ""}" id="tabHighWin" type="button" role="tab" aria-selected="${state.picksTab === "high_win"}">高勝率參考 >= 65% (${freshHighWin.length})</button>
+        </div>
       </div>
+      ${activeList.length ? `<div class="picks-grid">${renderPickCards(activeList)}</div>` : emptyBlock}
     `;
+
+    document.getElementById("tabModeC")?.addEventListener("click", () => {
+      state.picksTab = "mode_c";
+      showTopPicks();
+    });
+    document.getElementById("tabHighWin")?.addEventListener("click", () => {
+      state.picksTab = "high_win";
+      showTopPicks();
+    });
+    document.getElementById("switchHighWinBtn")?.addEventListener("click", () => {
+      state.picksTab = "high_win";
+      showTopPicks();
+    });
+    document.getElementById("gotoMatchesBtn")?.addEventListener("click", () => {
+      state.activeView = "matches";
+      syncNavState("matches");
+    });
 
     els.contentPane.querySelectorAll(".pick-card").forEach((el) => {
       el.addEventListener("click", () => selectMatch(el.dataset.id));
@@ -995,6 +1021,59 @@ function renderMatchAnalysis(d) {
     </section>`;
   };
 
+  const renderIntlOddsCard = () => {
+    const io = d.intl_odds;
+    if (!io) return "";
+    const hadOpts = d.markets.HAD?.options || [];
+    const hkH = hadOpts.find((x) => x.code === "H")?.odds ?? "-";
+    const hkD = hadOpts.find((x) => x.code === "D")?.odds ?? "-";
+    const hkA = hadOpts.find((x) => x.code === "A")?.odds ?? "-";
+    return `<section class="panel">
+      <div class="panel-head">
+        <h3 class="panel-title">跨盤口賠率對比（HKJC vs ${esc(io.provider || "國際莊家")}）</h3>
+        ${io.over_under ? `<span class="tag mono">國際大細線 ${io.over_under}</span>` : ""}
+      </div>
+      <div class="om-grid">
+        <div class="om-cell">
+          <div class="om-lbl">主勝 (${esc(m.homeTeam.name_ch)})</div>
+          <div class="om-val">${hkH} / ${io.H ?? "-"}</div>
+          <div class="om-delta ${io.hkjc_edge_H >= 2 ? "om-up" : io.hkjc_edge_H <= -2 ? "om-dn" : "om-flat"}">國際隱含 ${io.prob_H ?? "-"}%</div>
+        </div>
+        <div class="om-cell">
+          <div class="om-lbl">和局</div>
+          <div class="om-val">${hkD} / ${io.D ?? "-"}</div>
+          <div class="om-delta om-flat">國際隱含 ${io.prob_D ?? "-"}%</div>
+        </div>
+        <div class="om-cell">
+          <div class="om-lbl">客勝 (${esc(m.awayTeam.name_ch)})</div>
+          <div class="om-val">${hkA} / ${io.A ?? "-"}</div>
+          <div class="om-delta ${io.hkjc_edge_A >= 2 ? "om-up" : io.hkjc_edge_A <= -2 ? "om-dn" : "om-flat"}">國際隱含 ${io.prob_A ?? "-"}%</div>
+        </div>
+      </div>
+    </section>`;
+  };
+
+  const renderLineupsCard = () => {
+    const lu = d.lineups;
+    if (!lu || (!(lu.home || []).length && !(lu.away || []).length)) return "";
+    return `<section class="panel">
+      <div class="panel-head">
+        <h3 class="panel-title">臨場正選陣容</h3>
+        <span class="tag tag-accent">已公布</span>
+      </div>
+      <div class="teams-grid">
+        <div class="team-col">
+          <h4>主隊正選 (${esc(m.homeTeam.name_ch)})</h4>
+          <p style="font-size:13px;color:var(--text-secondary)">${(lu.home || []).map((n) => esc(n)).join(" · ") || "暫未公布"}</p>
+        </div>
+        <div class="team-col">
+          <h4>客隊正選 (${esc(m.awayTeam.name_ch)})</h4>
+          <p style="font-size:13px;color:var(--text-secondary)">${(lu.away || []).map((n) => esc(n)).join(" · ") || "暫未公布"}</p>
+        </div>
+      </div>
+    </section>`;
+  };
+
   const renderTeamBox = (t, sideLabel) => {
     const hasPublicStats = Boolean(t.rank || t.record || (t.recent_form && t.recent_form.length));
     const formHtml = (t.recent_form || []).length
@@ -1025,6 +1104,10 @@ function renderMatchAnalysis(d) {
         <div class="stat-line"><span>今季戰績 / 積分</span><strong>${t.record ? `${t.record} (${t.points}分)` : "盤口推算"}</strong></div>
         <div class="stat-line"><span>場均入球 / 失球</span><strong>${t.gf_pg !== null ? `${t.gf_pg} / ${t.ga_pg}` : `預期 ${t.implied_xg ?? "-"} 球`}</strong></div>
         <div class="stat-line"><span>備戰休息日數</span><strong>${t.rest_days ? `${t.rest_days} 日` : "未收錄"}</strong></div>
+        ${t.congestion_14d !== null && t.congestion_14d !== undefined ? `<div class="stat-line"><span>近 14 日賽程</span><strong>${t.congestion_14d} 場</strong></div>` : ""}
+        ${t.tsr_pct !== null && t.tsr_pct !== undefined ? `<div class="stat-line"><span>近 5 場射門佔比 (TSR)</span><strong>${t.tsr_pct}%</strong></div>` : ""}
+        ${t.avg_cards !== null && t.avg_cards !== undefined ? `<div class="stat-line"><span>場均紀律牌數</span><strong>${t.avg_cards}</strong></div>` : ""}
+        ${t.stakes ? `<div class="stat-line"><span>戰意評估</span><strong>${esc(t.stakes.label)}</strong></div>` : ""}
         ${t.avg_corners_for !== null && t.avg_corners_for !== undefined ? `<div class="stat-line"><span>場均開出角球</span><strong>${t.avg_corners_for} 個</strong></div>` : ""}
         ${t.elo ? `<div class="stat-line"><span>實力評分 (Elo)</span><strong>${t.elo}</strong></div>` : `<div class="stat-line"><span>模型推算勝率</span><strong>${t.implied_win_pct ?? "-"}%</strong></div>`}
         <div style="margin-top:12px;font-size:12px;color:var(--text-muted)">近 5 場走勢（左舊右新）</div>
@@ -1149,6 +1232,8 @@ function renderMatchAnalysis(d) {
     </section>
 
     ${renderOddsMoveCard()}
+    ${renderIntlOddsCard()}
+    ${renderLineupsCard()}
 
     <section class="panel">
       <div class="panel-head">
