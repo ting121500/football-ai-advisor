@@ -1,8 +1,8 @@
 """
 Static Snapshot Exporter for GitHub Pages (24/7 Free Cloud Hosting)
-Fetches live HKJC 7-market odds, 3-season historical data, ESPN standings,
-runs the full 4-model ML ensemble across all matches, builds top picks & parlays,
-and exports a self-contained static site into `docs/` for GitHub Pages.
+Fetches live HKJC 7-market odds (ended matches filtered out), 6-season historical data,
+ESPN standings & recent 5-match form, runs the 6-model v4 ML ensemble across all active matches,
+builds strictly upcoming top picks & parlays, and exports a self-contained static site into `docs/`.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
-from .data_fetcher import data_hub
+from .data_fetcher import data_hub, is_match_ended, is_match_started
 from .predictor import FootballPredictorEngine
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -28,8 +28,11 @@ async def export_all() -> Dict[str, Any]:
     predictor = FootballPredictorEngine(data_hub)
     metrics = await asyncio.to_thread(predictor.train_or_load)
 
+    now = time.time()
     res = await data_hub.get_hkjc_matches(force=True)
-    all_matches = res["matches"]
+    all_matches = data_hub.filter_active_matches(res["matches"], now_ts=now)
+    if all_matches:
+        await data_hub.hydrate_espn_forms_for_matches(all_matches)
 
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     DATA_OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -45,10 +48,9 @@ async def export_all() -> Dict[str, Any]:
 
     snapshot_path = DATA_OUT_DIR / "snapshot.json"
     if not all_matches:
-        print("WARNING: 0 live HKJC matches fetched; preserving existing snapshot if present.")
+        print("WARNING: 0 active live HKJC matches fetched; preserving existing snapshot if present.")
         return {"exported": False, "matches": 0, "error": res.get("error")}
 
-    # League summary
     league_counts: Dict[str, Dict[str, Any]] = {}
     for m in all_matches:
         t = m["tournament"]
@@ -63,16 +65,20 @@ async def export_all() -> Dict[str, Any]:
         league_counts[code]["count"] += 1
     leagues_sorted = sorted(league_counts.values(), key=lambda x: (-x["count"], x["name_ch"]))
 
-    # Analyze every live match once
+    # Strictly upcoming (not started, not ended) matches for Top Picks & Parlays
+    upcoming = [
+        m for m in all_matches
+        if not is_match_ended(m.get("status"), m.get("kickOffTime"), now_ts=now)
+        and not is_match_started(m.get("kickOffTime"), m.get("status"), bool(m.get("inplay")), now_ts=now)
+    ]
+    upcoming_ids = {m["id"] for m in upcoming}
+
     analyses: Dict[str, Dict[str, Any]] = {}
     top_pick_candidates: List[Dict[str, Any]] = []
-    upcoming = [m for m in all_matches if not m.get("inplay")] or all_matches
-    upcoming_ids = {m["id"] for m in upcoming}
 
     for m in all_matches:
         try:
             an = predictor.analyze_match(m)
-            # Strip duplicate model_info per match to keep JSON ultra-compact
             an_compact = dict(an)
             an_compact.pop("model_info", None)
             analyses[m["id"]] = an_compact
@@ -95,6 +101,8 @@ async def export_all() -> Dict[str, Any]:
                         "match_id": m["id"],
                         "frontEndId": m["frontEndId"],
                         "kickOffTime": m["kickOffTime"],
+                        "kickOffTs": m.get("kickOffTs"),
+                        "status": m.get("status"),
                         "tournament": m["tournament"],
                         "homeTeam": m["homeTeam"],
                         "awayTeam": m["awayTeam"],
@@ -110,9 +118,8 @@ async def export_all() -> Dict[str, Any]:
             continue
 
     top_pick_candidates.sort(key=lambda x: x["rank_score"], reverse=True)
-    parlays_data = predictor.build_parlays(all_matches)
+    parlays_data = predictor.build_parlays(all_matches, now_ts=now)
 
-    # Compact match list entries (keep HAD for sidebar preview; full odds already in analyses)
     compact_matches = []
     for m in all_matches:
         compact_matches.append({
@@ -120,6 +127,7 @@ async def export_all() -> Dict[str, Any]:
             "frontEndId": m["frontEndId"],
             "matchDate": m["matchDate"],
             "kickOffTime": m["kickOffTime"],
+            "kickOffTs": m.get("kickOffTs"),
             "status": m["status"],
             "inplay": m["inplay"],
             "homeTeam": m["homeTeam"],
@@ -129,6 +137,7 @@ async def export_all() -> Dict[str, Any]:
             "odds": {"HAD": m["odds"].get("HAD")},
         })
 
+    # Export top 20 upcoming picks so client-side real-time filter still has 8 fresh picks between cloud syncs
     snapshot = {
         "mode": "cloud_static",
         "source": res["source"],
@@ -138,9 +147,9 @@ async def export_all() -> Dict[str, Any]:
         "matches": compact_matches,
         "model": metrics,
         "top_picks": {
-            "count": min(8, len(top_pick_candidates)),
+            "count": min(20, len(top_pick_candidates)),
             "total_scanned": len(upcoming),
-            "picks": top_pick_candidates[:8],
+            "picks": top_pick_candidates[:20],
         },
         "parlays": parlays_data,
         "analyses": analyses,
@@ -150,8 +159,8 @@ async def export_all() -> Dict[str, Any]:
         json.dump(snapshot, f, ensure_ascii=False, separators=(",", ":"))
 
     size_kb = snapshot_path.stat().st_size / 1024.0
-    print(f"Exported {len(compact_matches)} matches & {len(parlays_data['parlays'])} parlays -> {snapshot_path} ({size_kb:.1f} KB)")
-    return {"exported": True, "matches": len(compact_matches), "size_kb": round(size_kb, 1)}
+    print(f"Exported {len(compact_matches)} active matches ({len(upcoming)} upcoming) & {len(parlays_data['parlays'])} parlays -> {snapshot_path} ({size_kb:.1f} KB)")
+    return {"exported": True, "matches": len(compact_matches), "upcoming": len(upcoming), "size_kb": round(size_kb, 1)}
 
 
 if __name__ == "__main__":

@@ -1,49 +1,73 @@
 """
-Deep-Trained v3 5-Model Ensemble ML + Quantitative Football Prediction & Parlay Engine
+Deep-Trained v4 6-Model Stacking ML + Quantitative Football Prediction & Parlay Engine
 
-Upgrades in v3:
-1. 6 Seasons x 28 Global Leagues (~30,000+ real completed matches) with Time-Decay Sample Weighting
-2. 30 Domain-Rich Pre-Match Features (zero chronological leakage):
-   - Elo diff, Short (3g) / Medium (5g) / Long (10g) PPG, Venue-Specific Home/Away Form
-   - Opponent-Adjusted Strength-of-Schedule Form, Rest Days / Fixture Fatigue
-   - Consecutive Win/Loss Streak, xG Regression Signal, Shots-on-Target & Shots Volume
-   - Dixon-Coles Expected Goals (H/A/Total), Half-Time & Second-Half Scoring Splits
-   - Corner Rates, Devigged 1X2 Market Probabilities + Devigged Over/Under 2.5 Market Probability
-3. 5-Model Diverse Ensemble + Auto-Optimized Stacking Weights + Temperature Calibration:
-   - Model 1: Time-Weighted L2 Multinomial Logistic Regression (L-BFGS-B)
-   - Model 2: Deep 2-Hidden-Layer Neural Network (Deep MLP, 30 -> 22 -> 12 -> 3, tanh)
-   - Model 3: Wide Smooth-ReLU Neural Network (Softplus MLP, 30 -> 20 -> 3)
-   - Model 4: True Depth-2 Gradient Boosted Decision Trees (85 trees, 2-way feature interactions)
-   - Model 5: Dixon-Coles Statistical Poisson Model (integrated into Stacking optimizer)
-4. Out-of-Sample Chronological Backtest Metrics (1X2, High-Consensus 1X2, O/U 2.5, HT, Corners)
-5. Complete 7-Market Evaluation (HAD, HDC, HIL, CHL, FHA, HFT, CRS) + Smart Parlay Builder
+Upgrades in v4:
+1. 42 Domain-Rich Pre-Match Features (zero chronological leakage):
+   - League-Normalized Attack/Defense Ratios & Rolling League Baselines (home win rate, draw rate, avg goals, avg corners)
+   - Logit-Space Market Odds Features (log(p_h/p_d), log(p_a/p_d), log(p_h/p_a)) + Market-vs-Model Edge Signals
+   - Elo, Short (3g) / Medium (5g) / Long (10g) PPG, Venue-Specific Form, Opponent-Adjusted SoS Form
+   - Rest Days / Fixture Fatigue, Consecutive Streak, xG Regression, Shot Conversion Efficiency
+   - Half-Time & Second-Half Splits, Recent BTTS Rate, Corner Rates, Devigged O/U 2.5 Odds
+2. 6-Model Diverse Stacking Ensemble with Internal CV Hyperparameter Tuning:
+   - Model 1: Auto-Tuned L2 Softmax Logistic Regression (CV-selected L2)
+   - Model 2: Interaction-Term L2 Softmax Logistic Regression (explicit 2nd-order football interactions)
+   - Model 3: Deep 2-Hidden-Layer Neural Network (Deep MLP, 42 -> 24 -> 12 -> 3, tanh)
+   - Model 4: Wide Smooth-ReLU Neural Network (Softplus MLP, 42 -> 22 -> 3)
+   - Model 5: True Depth-3 Histogram Gradient Boosted Decision Trees (up to 8 leaves/tree)
+   - Model 6: League-Calibrated Dixon-Coles Poisson Statistical Model
+3. Dedicated 3-Model ML BTTS (兩隊都有入球) Classifier + Temperature Calibration + ECE + Flat-Stake EV Backtest
+4. League-Scoped Team Matching + ESPN Women's & Recent-5 Form Fallback + Market-Implied Profile Fallback
+5. Strict Upcoming-Match Filtering for Top Picks & Smart Parlays
 """
 
 from __future__ import annotations
 
 import json
 import math
+import time
 from collections import defaultdict, deque
-from datetime import date, datetime
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.optimize import minimize, minimize_scalar
 from scipy.stats import nbinom, poisson
 
-from .data_fetcher import CACHE_DIR, FootballDataHub, best_team_match
+from .data_fetcher import (
+    CACHE_DIR,
+    HKJC_TO_FD_LEAGUE,
+    FootballDataHub,
+    best_team_match,
+    is_match_ended,
+    is_match_started,
+)
 
 MAX_GOALS = 8
 MAX_HALF_GOALS = 5
 MAX_CORNERS = 26
-MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v3.npz"
-MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v3.json"
+MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v4.npz"
+MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v4.json"
 
 HFT_LABELS_CH = {
     "H:H": "主主", "H:D": "主和", "H:A": "主客",
     "D:H": "和主", "D:D": "和和", "D:A": "和客",
     "A:H": "客主", "A:D": "客和", "A:A": "客客",
 }
+
+# Explicit high-signal interaction feature index pairs on the 42-dim feature vector
+# (indices mapped cleanly inside TeamRatingState.build_features)
+INTERACTION_PAIRS = [
+    (0, 15),   # elo_diff * rest_diff
+    (0, 5),    # elo_diff * venue_ppg_diff
+    (12, 34),  # xg_luck_diff * logit_h_vs_a
+    (19, 29),  # exp_tot_goals * league_tot_goals
+    (16, 23),  # fatigue_diff * 2nd_half_diff
+    (32, 33),  # logit_h_vs_d * logit_a_vs_d
+    (34, 4),   # logit_h_vs_a * sos_ppg_diff
+    (35, 36),  # elo_vs_mkt_h * dc_vs_mkt_h
+    (30, 37),  # league_draw_rate * abs_logit_gap (draw sensitivity)
+    (27, 28),  # rel_att_h_vs_def_a * rel_att_a_vs_def_h
+]
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +91,22 @@ def _brier_score(y_true: np.ndarray, probs: np.ndarray) -> float:
     return float(np.mean(np.sum((probs - Y) ** 2, axis=1)))
 
 
+def _ece_score(y_true: np.ndarray, probs: np.ndarray, n_bins: int = 10) -> float:
+    """Expected Calibration Error on top predicted probability."""
+    conf = np.max(probs, axis=1)
+    pred = np.argmax(probs, axis=1)
+    acc = (pred == y_true).astype(float)
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = len(y_true)
+    for b in range(n_bins):
+        mask = (conf >= edges[b]) & (conf < edges[b + 1] if b < n_bins - 1 else conf <= edges[b + 1])
+        cnt = int(np.sum(mask))
+        if cnt > 0:
+            ece += (cnt / n) * abs(float(np.mean(acc[mask])) - float(np.mean(conf[mask])))
+    return float(ece)
+
+
 def _apply_temperature(probs: np.ndarray, temp: float) -> np.ndarray:
     logits = np.log(np.clip(probs, 1e-12, 1.0)) / max(temp, 0.25)
     return _softmax(logits)
@@ -79,24 +119,31 @@ def _fit_temperature(y_val: np.ndarray, probs_val: np.ndarray) -> float:
     return float(res.x)
 
 
-def _fit_stacking_weights(y_val: np.ndarray, model_probs_list: List[np.ndarray]) -> np.ndarray:
-    """Optimize convex ensemble weights (sum=1, w_i >= 0.05) to minimize out-of-sample log-loss."""
+def _fit_stacking_weights(y_val: np.ndarray, model_probs_list: List[np.ndarray], floor: float = 0.02) -> np.ndarray:
+    """Optimize convex stacking weights (sum=1, w_i >= floor) to strictly minimize out-of-sample NLL."""
     m = len(model_probs_list)
     def obj(raw_w: np.ndarray) -> float:
         w = np.exp(raw_w - np.max(raw_w))
         w = w / np.sum(w)
-        # Keep diversity floor (>= 0.05 per model)
-        w = 0.05 + (1.0 - 0.05 * m) * w
+        w = floor + (1.0 - floor * m) * w
         blend = np.zeros_like(model_probs_list[0])
         for wi, pi in zip(w, model_probs_list):
             blend += wi * pi
         return _log_loss_score(y_val, blend)
 
-    res = minimize(obj, np.zeros(m), method="Nelder-Mead", options={"maxiter": 300})
+    res = minimize(obj, np.zeros(m), method="Nelder-Mead", options={"maxiter": 400})
     w = np.exp(res.x - np.max(res.x))
     w = w / np.sum(w)
-    w = 0.05 + (1.0 - 0.05 * m) * w
+    w = floor + (1.0 - floor * m) * w
     return w / np.sum(w)
+
+
+def _augment_interactions(X: np.ndarray) -> np.ndarray:
+    """Append curated 2nd-order football interaction terms + quadratic logit terms."""
+    extra = [X[:, i] * X[:, j] for i, j in INTERACTION_PAIRS]
+    extra.append(X[:, 32] ** 2)  # logit_h_vs_d^2
+    extra.append(X[:, 33] ** 2)  # logit_a_vs_d^2
+    return np.hstack([X, np.column_stack(extra)])
 
 
 class StandardScalerNP:
@@ -117,7 +164,7 @@ class StandardScalerNP:
 class SoftmaxLogisticModel:
     """Time-weighted L2-regularized Multinomial Logistic Regression via L-BFGS-B."""
 
-    def __init__(self, n_classes: int, l2: float = 10.0) -> None:
+    def __init__(self, n_classes: int, l2: float = 20.0) -> None:
         self.n_classes = n_classes
         self.l2 = l2
         self.W: Optional[np.ndarray] = None
@@ -142,7 +189,7 @@ class SoftmaxLogisticModel:
             gb = np.sum(diff, axis=0)
             return float(loss), np.concatenate([gW.ravel(), gb])
 
-        res = minimize(loss_and_grad, np.zeros(d * k + k), jac=True, method="L-BFGS-B", options={"maxiter": 240})
+        res = minimize(loss_and_grad, np.zeros(d * k + k), jac=True, method="L-BFGS-B", options={"maxiter": 260})
         self.W = res.x[: d * k].reshape(d, k)
         self.b = res.x[d * k :]
         return self
@@ -151,23 +198,36 @@ class SoftmaxLogisticModel:
         return _softmax(X @ self.W + self.b)
 
 
+def _select_best_l2(
+    X_tr: np.ndarray, y_tr: np.ndarray, w_tr: np.ndarray, n_classes: int, grid: List[float]
+) -> float:
+    """Chronological internal 85/15 split inside training data to auto-tune L2 without touching final val set."""
+    sp = int(len(X_tr) * 0.85)
+    best_l2 = grid[0]
+    best_ll = 1e9
+    for l2 in grid:
+        m = SoftmaxLogisticModel(n_classes, l2=l2).fit(X_tr[:sp], y_tr[:sp], w_tr[:sp])
+        ll = _log_loss_score(y_tr[sp:], m.predict_proba(X_tr[sp:]))
+        if ll < best_ll:
+            best_ll = ll
+            best_l2 = l2
+    return best_l2
+
+
 class NeuralNetClassifier:
     """Time-weighted 1-hidden-layer MLP supporting 'tanh' or 'softplus'."""
 
     def __init__(
-        self, n_classes: int, hidden: int = 20, l2: float = 22.0, activation: str = "softplus", seed: int = 108
+        self, n_classes: int, hidden: int = 22, l2: float = 35.0, activation: str = "softplus", seed: int = 108
     ) -> None:
         self.n_classes = n_classes
         self.hidden = hidden
         self.l2 = l2
         self.activation = activation
         self.seed = seed
-        self.W1: Optional[np.ndarray] = None
-        self.b1: Optional[np.ndarray] = None
-        self.W2: Optional[np.ndarray] = None
-        self.b2: Optional[np.ndarray] = None
+        self.W1 = self.b1 = self.W2 = self.b2 = None
 
-    def _unpack(self, params: np.ndarray, d: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _unpack(self, params: np.ndarray, d: int):
         h, k = self.hidden, self.n_classes
         i1 = d * h
         i2 = i1 + h
@@ -191,10 +251,8 @@ class NeuralNetClassifier:
 
         rng = np.random.default_rng(self.seed)
         p0 = np.concatenate([
-            rng.normal(0, 1.0 / math.sqrt(d), size=(d, h)).ravel(),
-            np.zeros(h),
-            rng.normal(0, 1.0 / math.sqrt(h), size=(h, k)).ravel(),
-            np.zeros(k),
+            rng.normal(0, 1.0 / math.sqrt(d), size=(d, h)).ravel(), np.zeros(h),
+            rng.normal(0, 1.0 / math.sqrt(h), size=(h, k)).ravel(), np.zeros(k),
         ])
 
         def loss_and_grad(params: np.ndarray) -> Tuple[float, np.ndarray]:
@@ -211,7 +269,7 @@ class NeuralNetClassifier:
             gb1 = np.sum(dH, axis=0)
             return float(loss), np.concatenate([gW1.ravel(), gb1, gW2.ravel(), gb2])
 
-        res = minimize(loss_and_grad, p0, jac=True, method="L-BFGS-B", options={"maxiter": 220})
+        res = minimize(loss_and_grad, p0, jac=True, method="L-BFGS-B", options={"maxiter": 230})
         self.W1, self.b1, self.W2, self.b2 = self._unpack(res.x, d)
         return self
 
@@ -223,7 +281,7 @@ class NeuralNetClassifier:
 class DeepMLPClassifier:
     """Time-weighted 2-Hidden-Layer Deep Neural Network (d -> h1 -> h2 -> k, tanh, L-BFGS-B)."""
 
-    def __init__(self, n_classes: int, h1: int = 22, h2: int = 12, l2: float = 28.0, seed: int = 42) -> None:
+    def __init__(self, n_classes: int, h1: int = 24, h2: int = 12, l2: float = 42.0, seed: int = 42) -> None:
         self.n_classes = n_classes
         self.h1 = h1
         self.h2 = h2
@@ -277,7 +335,7 @@ class DeepMLPClassifier:
             gb1 = np.sum(dZ1, axis=0)
             return float(nll + reg), np.concatenate([gW1.ravel(), gb1, gW2.ravel(), gb2, gW3.ravel(), gb3])
 
-        res = minimize(loss_and_grad, p0, jac=True, method="L-BFGS-B", options={"maxiter": 220})
+        res = minimize(loss_and_grad, p0, jac=True, method="L-BFGS-B", options={"maxiter": 230})
         self.W1, self.b1, self.W2, self.b2, self.W3, self.b3 = self._unpack(res.x, d)
         return self
 
@@ -287,29 +345,26 @@ class DeepMLPClassifier:
         return _softmax(A2 @ self.W3 + self.b3)
 
 
-class Depth2GBDTNP:
+class Depth3GBDTNP:
     """
-    True Depth-2 Multi-Class Gradient Boosted Decision Trees in pure NumPy.
-    Each tree has 1 root split + 2 child splits (4 leaves), capturing 2-way feature interactions!
+    True Depth-3 Multi-Class Histogram Gradient Boosted Decision Trees in pure NumPy.
+    7 internal split nodes (heap-indexed 0..6) + 8 leaves (0..7), capturing 3-way interactions!
     """
 
-    def __init__(self, n_classes: int, n_estimators: int = 85, lr: float = 0.06, n_bins: int = 8) -> None:
+    def __init__(self, n_classes: int, n_estimators: int = 70, lr: float = 0.055, n_bins: int = 8) -> None:
         self.n_classes = n_classes
         self.n_estimators = n_estimators
         self.lr = lr
         self.n_bins = n_bins
         self.init_logits: Optional[np.ndarray] = None
-        # Shape: (n_estimators, n_classes, 3) for [root, left_child, right_child]
-        self.split_feat: Optional[np.ndarray] = None
-        self.split_thresh: Optional[np.ndarray] = None
-        # Shape: (n_estimators, n_classes, 4) for [LL, LR, RL, RR]
-        self.leaf_vals: Optional[np.ndarray] = None
+        self.split_feat: Optional[np.ndarray] = None    # (n_est, k, 7)
+        self.split_thresh: Optional[np.ndarray] = None  # (n_est, k, 7)
+        self.leaf_vals: Optional[np.ndarray] = None     # (n_est, k, 8)
 
     @staticmethod
     def _best_split(
         rc: np.ndarray, hc: np.ndarray, X_bin: np.ndarray, n_bins: int, reg: float
     ) -> Tuple[int, int, float, float]:
-        """Vectorized histogram split finder over integer-binned matrix X_bin (n, d) in 0..n_bins."""
         d = X_bin.shape[1]
         sum_r = float(np.sum(rc))
         sum_h = float(np.sum(hc))
@@ -337,7 +392,7 @@ class Depth2GBDTNP:
                 best_rv = float(gr[b] / (hr[b] + reg))
         return best_j, best_b, best_lv, best_rv
 
-    def fit(self, X: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> "Depth2GBDTNP":
+    def fit(self, X: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> "Depth3GBDTNP":
         n, d = X.shape
         k = self.n_classes
         Y = np.zeros((n, k), dtype=float)
@@ -348,18 +403,19 @@ class Depth2GBDTNP:
         self.init_logits = np.log(priors)
         F = np.tile(self.init_logits, (n, 1))
 
-        # Pre-bin features into 0..n_bins using quantiles (super fast histogram splitting!)
         qs = np.linspace(0.10, 0.90, self.n_bins)
-        cand_thresh = np.quantile(X, qs, axis=0)  # (n_bins, d)
+        cand_thresh = np.quantile(X, qs, axis=0)
         X_bin = np.zeros((n, d), dtype=np.int32)
         for j in range(d):
             X_bin[:, j] = np.searchsorted(cand_thresh[:, j], X[:, j], side="right")
 
-        self.split_feat = np.zeros((self.n_estimators, k, 3), dtype=np.int32)
-        self.split_thresh = np.zeros((self.n_estimators, k, 3), dtype=np.float64)
-        self.leaf_vals = np.zeros((self.n_estimators, k, 4), dtype=np.float64)
+        self.split_feat = np.zeros((self.n_estimators, k, 7), dtype=np.int32)
+        self.split_thresh = np.zeros((self.n_estimators, k, 7), dtype=np.float64)
+        self.leaf_vals = np.zeros((self.n_estimators, k, 8), dtype=np.float64)
 
-        reg = 24.0
+        reg = 32.0
+        min_child = 70
+
         for m in range(self.n_estimators):
             P = _softmax(F)
             R = (Y - P) * sw[:, None]
@@ -368,33 +424,40 @@ class Depth2GBDTNP:
             for c in range(k):
                 rc = R[:, c]
                 hc = H[:, c]
-                # Root split
-                rj, rb, rlv, rrv = self._best_split(rc, hc, X_bin, self.n_bins, reg)
-                rth = float(cand_thresh[rb, rj])
-                left_mask = X_bin[:, rj] <= rb
-                right_mask = ~left_mask
 
-                # Left child split
-                if np.sum(left_mask) >= 60:
-                    lj, lb, v_ll, v_lr = self._best_split(rc[left_mask], hc[left_mask], X_bin[left_mask], self.n_bins, reg)
-                    lth = float(cand_thresh[lb, lj])
-                else:
-                    lj, lth, v_ll, v_lr = rj, rth, rlv, rlv
+                # Heap-indexed binary tree of depth 3: nodes 0..6, leaves 0..7
+                node_idx_lists: List[np.ndarray] = [np.arange(n)] + [np.empty(0, dtype=np.int32)] * 14
+                sf = np.zeros(7, dtype=np.int32)
+                st = np.zeros(7, dtype=np.float64)
+                lv = np.zeros(8, dtype=np.float64)
 
-                # Right child split
-                if np.sum(right_mask) >= 60:
-                    jj, jb, v_rl, v_rr = self._best_split(rc[right_mask], hc[right_mask], X_bin[right_mask], self.n_bins, reg)
-                    jth = float(cand_thresh[jb, jj])
-                else:
-                    jj, jth, v_rl, v_rr = rj, rth, rrv, rrv
+                for node in range(7):
+                    idxs = node_idx_lists[node]
+                    if len(idxs) >= min_child * 2:
+                        j, b, _, _ = self._best_split(rc[idxs], hc[idxs], X_bin[idxs], self.n_bins, reg)
+                        th = float(cand_thresh[b, j])
+                        l_sel = X_bin[idxs, j] <= b
+                        sf[node] = j
+                        st[node] = th
+                        node_idx_lists[2 * node + 1] = idxs[l_sel]
+                        node_idx_lists[2 * node + 2] = idxs[~l_sel]
+                    else:
+                        sf[node] = 0
+                        st[node] = 1e18  # send all to left child
+                        node_idx_lists[2 * node + 1] = idxs
+                        node_idx_lists[2 * node + 2] = np.empty(0, dtype=np.int32)
 
-                self.split_feat[m, c] = [rj, lj, jj]
-                self.split_thresh[m, c] = [rth, lth, jth]
-                self.leaf_vals[m, c] = [v_ll, v_lr, v_rl, v_rr]
+                pred = np.zeros(n, dtype=float)
+                for leaf in range(8):
+                    idxs = node_idx_lists[7 + leaf]
+                    if len(idxs) > 0:
+                        val = float(np.sum(rc[idxs]) / (np.sum(hc[idxs]) + reg))
+                        lv[leaf] = val
+                        pred[idxs] = val
 
-                pred_l = np.where(X[:, lj] <= lth, v_ll, v_lr)
-                pred_r = np.where(X[:, jj] <= jth, v_rl, v_rr)
-                pred = np.where(X[:, rj] <= rth, pred_l, pred_r)
+                self.split_feat[m, c] = sf
+                self.split_thresh[m, c] = st
+                self.leaf_vals[m, c] = lv
                 F[:, c] += self.lr * pred
         return self
 
@@ -403,17 +466,22 @@ class Depth2GBDTNP:
         F = np.tile(self.init_logits, (n, 1))
         for m in range(self.n_estimators):
             for c in range(self.n_classes):
-                rj, lj, jj = self.split_feat[m, c]
-                rth, lth, jth = self.split_thresh[m, c]
-                v_ll, v_lr, v_rl, v_rr = self.leaf_vals[m, c]
-                pred_l = np.where(X[:, lj] <= lth, v_ll, v_lr)
-                pred_r = np.where(X[:, jj] <= jth, v_rl, v_rr)
-                F[:, c] += self.lr * np.where(X[:, rj] <= rth, pred_l, pred_r)
+                sf = self.split_feat[m, c]
+                st = self.split_thresh[m, c]
+                lv = self.leaf_vals[m, c]
+                # Vectorized traversal across 3 levels -> leaf index 0..7
+                go_r0 = (X[:, sf[0]] > st[0]).astype(np.int32)
+                n1 = 1 + go_r0  # 1 or 2
+                go_r1 = (X[np.arange(n), sf[n1]] > st[n1]).astype(np.int32)
+                n2 = 3 + 2 * go_r0 + go_r1  # 3..6
+                go_r2 = (X[np.arange(n), sf[n2]] > st[n2]).astype(np.int32)
+                leaf = 4 * go_r0 + 2 * go_r1 + go_r2
+                F[:, c] += self.lr * lv[leaf]
         return _softmax(F)
 
 
 class RidgeRegressorNP:
-    def __init__(self, l2: float = 35.0) -> None:
+    def __init__(self, l2: float = 45.0) -> None:
         self.l2 = l2
         self.w: Optional[np.ndarray] = None
         self.b: float = 0.0
@@ -692,30 +760,40 @@ def compute_hft_matrix(
 
 
 # ---------------------------------------------------------------------------
-# Chronological Team Rating State v3 (30 Domain Features)
+# Chronological Team & League Rating State v4 (42 Domain Features)
 # ---------------------------------------------------------------------------
 
 class TeamRatingState:
     def __init__(self) -> None:
         self.elo: Dict[str, float] = defaultdict(lambda: 1500.0)
-        self.att_home: Dict[str, float] = defaultdict(lambda: 1.40)
+        self.att_home: Dict[str, float] = defaultdict(lambda: 1.42)
         self.def_home: Dict[str, float] = defaultdict(lambda: 1.10)
         self.att_away: Dict[str, float] = defaultdict(lambda: 1.15)
-        self.def_away: Dict[str, float] = defaultdict(lambda: 1.35)
+        self.def_away: Dict[str, float] = defaultdict(lambda: 1.38)
         self.ht_att_home: Dict[str, float] = defaultdict(lambda: 0.62)
         self.ht_def_home: Dict[str, float] = defaultdict(lambda: 0.48)
         self.ht_att_away: Dict[str, float] = defaultdict(lambda: 0.48)
         self.ht_def_away: Dict[str, float] = defaultdict(lambda: 0.60)
-        self.sh_gf: Dict[str, float] = defaultdict(lambda: 0.72)  # 2nd-half scoring rate
-        self.sh_ga: Dict[str, float] = defaultdict(lambda: 0.72)  # 2nd-half conceding rate
+        self.sh_gf: Dict[str, float] = defaultdict(lambda: 0.72)
+        self.sh_ga: Dict[str, float] = defaultdict(lambda: 0.72)
         self.corn_for_home: Dict[str, float] = defaultdict(lambda: 5.4)
         self.corn_ag_home: Dict[str, float] = defaultdict(lambda: 4.4)
         self.corn_for_away: Dict[str, float] = defaultdict(lambda: 4.4)
         self.corn_ag_away: Dict[str, float] = defaultdict(lambda: 5.4)
         self.shots_for: Dict[str, float] = defaultdict(lambda: 12.0)
+        self.shot_conv: Dict[str, float] = defaultdict(lambda: 0.30)  # goals per SOT
+
+        # Rolling league-level baselines (fixes multi-league calibration bias!)
+        self.lg_hg: Dict[str, float] = defaultdict(lambda: 1.45)
+        self.lg_ag: Dict[str, float] = defaultdict(lambda: 1.18)
+        self.lg_hwin: Dict[str, float] = defaultdict(lambda: 0.44)
+        self.lg_draw: Dict[str, float] = defaultdict(lambda: 0.26)
+        self.lg_corn: Dict[str, float] = defaultdict(lambda: 9.8)
+        self.team_league: Dict[str, str] = {}
+        self.league_teams: Dict[str, set] = defaultdict(set)
 
         self.last_match_date: Dict[str, date] = {}
-        self.streak: Dict[str, int] = defaultdict(int)  # +N win streak, -N loss streak
+        self.streak: Dict[str, int] = defaultdict(int)
         self.recent: Dict[str, deque] = defaultdict(lambda: deque(maxlen=10))
         self.home_recent: Dict[str, deque] = defaultdict(lambda: deque(maxlen=6))
         self.away_recent: Dict[str, deque] = defaultdict(lambda: deque(maxlen=6))
@@ -729,7 +807,7 @@ class TeamRatingState:
             return {
                 "ppg": 1.35, "sos_ppg": 1.35, "gf": 1.30, "ga": 1.30,
                 "xgf": 1.30, "xga": 1.30, "sot_diff": 0.0, "over25": 0.50,
-                "ht_ppg": 1.25, "corn_tot": 9.8,
+                "btts": 0.52, "ht_ppg": 1.25, "corn_tot": 9.8,
             }
         cnt = len(items)
         return {
@@ -741,6 +819,7 @@ class TeamRatingState:
             "xga": sum(x["xga"] for x in items) / cnt,
             "sot_diff": sum(x["sot_diff"] for x in items) / cnt,
             "over25": sum(1.0 for x in items if (x["gf"] + x["ga"]) >= 3) / cnt,
+            "btts": sum(1.0 for x in items if (x["gf"] >= 1 and x["ga"] >= 1)) / cnt,
             "ht_ppg": sum(x["ht_pts"] for x in items) / cnt,
             "corn_tot": sum(x["corn_tot"] for x in items) / cnt,
         }
@@ -749,13 +828,13 @@ class TeamRatingState:
         prev = self.last_match_date.get(key)
         if not prev or not match_dt:
             return 6.5
-        diff = (match_dt - prev).days
-        return float(np.clip(diff, 2, 14))
+        return float(np.clip((match_dt - prev).days, 2, 14))
 
     def build_features(
         self,
         h_key: str,
         a_key: str,
+        league: Optional[str] = None,
         oh: Optional[float] = None,
         od: Optional[float] = None,
         oa: Optional[float] = None,
@@ -763,9 +842,14 @@ class TeamRatingState:
         ou: Optional[float] = None,
         match_iso_date: Optional[str] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Build 30-dim rich feature vector + 3-dim Dixon-Coles statistical 1X2 prior.
-        """
+        """Build 42-dim league-normalized & logit-space feature vector + 3-dim Dixon-Coles prior."""
+        lg = league or self.team_league.get(h_key) or self.team_league.get(a_key) or "DEFAULT"
+        lg_hg = max(self.lg_hg[lg], 0.85)
+        lg_ag = max(self.lg_ag[lg], 0.70)
+        lg_tot = lg_hg + lg_ag
+        lg_hwin = self.lg_hwin[lg]
+        lg_draw = self.lg_draw[lg]
+
         h3 = self._recent_stats(self.recent[h_key], 3)
         a3 = self._recent_stats(self.recent[a_key], 3)
         h5 = self._recent_stats(self.recent[h_key], 5)
@@ -776,8 +860,14 @@ class TeamRatingState:
         aa = self._recent_stats(self.away_recent[a_key], 5)
 
         elo_diff = (self.elo[h_key] - self.elo[a_key]) / 100.0
-        exp_hg = 0.5 * (self.att_home[h_key] + self.def_away[a_key])
-        exp_ag = 0.5 * (self.att_away[a_key] + self.def_home[h_key])
+        # League-normalized Dixon-Coles expected goals
+        rel_att_h = self.att_home[h_key] / lg_hg
+        rel_def_a = self.def_away[a_key] / lg_hg
+        rel_att_a = self.att_away[a_key] / lg_ag
+        rel_def_h = self.def_home[h_key] / lg_ag
+
+        exp_hg = float(np.clip(lg_hg * (0.52 * rel_att_h + 0.48 * rel_def_a), 0.25, 4.2))
+        exp_ag = float(np.clip(lg_ag * (0.52 * rel_att_a + 0.48 * rel_def_h), 0.20, 3.8))
         exp_ht_h = 0.5 * (self.ht_att_home[h_key] + self.ht_def_away[a_key])
         exp_ht_a = 0.5 * (self.ht_att_away[a_key] + self.ht_def_home[h_key])
         exp_corn_h = 0.5 * (self.corn_for_home[h_key] + self.corn_ag_away[a_key])
@@ -785,6 +875,7 @@ class TeamRatingState:
 
         xg_luck_diff = (h5["gf"] - h5["xgf"]) - (a5["gf"] - a5["xgf"])
         sh_diff = (self.sh_gf[h_key] - self.sh_ga[h_key]) - (self.sh_gf[a_key] - self.sh_ga[a_key])
+        shot_conv_diff = self.shot_conv[h_key] - self.shot_conv[a_key]
 
         mdt = _parse_iso_date(match_iso_date or "")
         rest_h = self._rest_days(h_key, mdt)
@@ -793,65 +884,94 @@ class TeamRatingState:
         fatigue_h = 1.0 if rest_h <= 3.5 else 0.0
         fatigue_a = 1.0 if rest_a <= 3.5 else 0.0
 
-        # Fast Dixon-Coles statistical 1X2 prior (Model 5)
-        dc_mat = dixon_coles_matrix(exp_hg, exp_ag)
+        # League-calibrated Dixon-Coles statistical prior (Model 6)
+        rho_lg = -0.10 if lg_draw >= 0.27 else -0.07
+        dc_mat = dixon_coles_matrix(exp_hg, exp_ag, rho=rho_lg)
         dc_h = float(np.sum(np.tril(dc_mat, k=-1)))
         dc_d = float(np.sum(np.diag(dc_mat)))
         dc_a = float(np.sum(np.triu(dc_mat, k=1)))
         dc_prior = np.array([dc_h, dc_d, dc_a], dtype=float)
+        i_idx, j_idx = np.indices(dc_mat.shape)
+        dc_o25 = float(np.sum(dc_mat[(i_idx + j_idx) > 2.5]))
 
+        we = 1.0 / (1.0 + 10.0 ** (-(self.elo[h_key] + 55.0 - self.elo[a_key]) / 400.0))
         if oh and od and oa and oh > 1.0 and od > 1.0 and oa > 1.0:
             mp_h, mp_d, mp_a = devig_odds([oh, od, oa])
         else:
-            we = 1.0 / (1.0 + 10.0 ** (-(self.elo[h_key] + 55.0 - self.elo[a_key]) / 400.0))
-            mp_d = 0.26 * (1.0 - abs(2 * we - 1.0) * 0.5)
+            mp_d = lg_draw * (1.0 - abs(2 * we - 1.0) * 0.45)
             mp_h = we * (1.0 - mp_d)
             mp_a = (1.0 - we) * (1.0 - mp_d)
 
+        mp_h = float(np.clip(mp_h, 0.015, 0.96))
+        mp_d = float(np.clip(mp_d, 0.025, 0.55))
+        mp_a = float(np.clip(mp_a, 0.015, 0.96))
+        s_mp = mp_h + mp_d + mp_a
+        mp_h, mp_d, mp_a = mp_h / s_mp, mp_d / s_mp, mp_a / s_mp
+
         if oo and ou and oo > 1.0 and ou > 1.0:
-            mp_o25 = devig_odds([oo, ou])[0]
+            mp_o25 = float(np.clip(devig_odds([oo, ou])[0], 0.05, 0.95))
         else:
-            i_idx, j_idx = np.indices(dc_mat.shape)
-            mp_o25 = float(np.sum(dc_mat[(i_idx + j_idx) > 2.5]))
+            mp_o25 = dc_o25
+
+        # Logit-space market features & discrepancy edges
+        logit_h_d = math.log(mp_h / mp_d)
+        logit_a_d = math.log(mp_a / mp_d)
+        logit_h_a = math.log(mp_h / mp_a)
+        elo_vs_mkt_h = (we * (1.0 - mp_d)) - mp_h
+        dc_vs_mkt_h = dc_h - mp_h
+        abs_logit_gap = abs(logit_h_a)
+        dc_vs_mkt_o25 = dc_o25 - mp_o25
 
         feats = np.array([
-            elo_diff,
-            h3["ppg"] - a3["ppg"],
-            h5["ppg"] - a5["ppg"],
-            h10["ppg"] - a10["ppg"],
-            h5["sos_ppg"] - a5["sos_ppg"],
-            hh["ppg"] - aa["ppg"],
-            hh["gf"] - aa["gf"],
-            hh["ga"] - aa["ga"],
-            h5["gf"] - a5["gf"],
-            h5["ga"] - a5["ga"],
-            h5["xgf"] - a5["xgf"],
-            h5["xga"] - a5["xga"],
-            xg_luck_diff,
-            h5["sot_diff"] - a5["sot_diff"],
-            (self.streak[h_key] - self.streak[a_key]) / 5.0,
-            rest_diff,
-            fatigue_h - fatigue_a,
-            exp_hg,
-            exp_ag,
-            exp_hg + exp_ag,
-            0.5 * (h5["over25"] + a5["over25"]),
-            h5["ht_ppg"] - a5["ht_ppg"],
-            exp_ht_h - exp_ht_a,
-            sh_diff,
-            exp_corn_h + exp_corn_a,
-            0.5 * (h5["corn_tot"] + a5["corn_tot"]),
-            self.shots_for[h_key] + self.shots_for[a_key],
-            mp_h,
-            mp_d,
-            mp_a,
-            mp_o25,
+            elo_diff,                               # 0
+            h3["ppg"] - a3["ppg"],                  # 1
+            h5["ppg"] - a5["ppg"],                  # 2
+            h10["ppg"] - a10["ppg"],                # 3
+            h5["sos_ppg"] - a5["sos_ppg"],          # 4
+            hh["ppg"] - aa["ppg"],                  # 5
+            hh["gf"] - aa["gf"],                    # 6
+            hh["ga"] - aa["ga"],                    # 7
+            h5["gf"] - a5["gf"],                    # 8
+            h5["ga"] - a5["ga"],                    # 9
+            h5["xgf"] - a5["xgf"],                  # 10
+            h5["xga"] - a5["xga"],                  # 11
+            xg_luck_diff,                           # 12
+            h5["sot_diff"] - a5["sot_diff"],        # 13
+            (self.streak[h_key] - self.streak[a_key]) / 5.0,  # 14
+            rest_diff,                              # 15
+            fatigue_h - fatigue_a,                  # 16
+            exp_hg,                                 # 17
+            exp_ag,                                 # 18
+            exp_hg + exp_ag,                        # 19
+            0.5 * (h5["over25"] + a5["over25"]),    # 20
+            h5["ht_ppg"] - a5["ht_ppg"],            # 21
+            exp_ht_h - exp_ht_a,                    # 22
+            sh_diff,                                # 23
+            exp_corn_h + exp_corn_a,                # 24
+            0.5 * (h5["corn_tot"] + a5["corn_tot"]),  # 25
+            self.shots_for[h_key] + self.shots_for[a_key],  # 26
+            rel_att_h * rel_def_a,                  # 27 (league-norm home attack edge)
+            rel_att_a * rel_def_h,                  # 28 (league-norm away attack edge)
+            lg_tot,                                 # 29 (league goal environment)
+            lg_draw,                                # 30 (league draw rate)
+            lg_hwin,                                # 31 (league home advantage)
+            logit_h_d,                              # 32
+            logit_a_d,                              # 33
+            logit_h_a,                              # 34
+            elo_vs_mkt_h,                           # 35
+            dc_vs_mkt_h,                            # 36
+            abs_logit_gap,                          # 37
+            mp_o25,                                 # 38
+            dc_vs_mkt_o25,                          # 39
+            0.5 * (h5["btts"] + a5["btts"]),        # 40
+            shot_conv_diff,                         # 41
         ], dtype=float)
         return feats, dc_prior
 
     def update(self, match: Dict[str, Any]) -> None:
         h = match["home_norm"]
         a = match["away_norm"]
+        lg = match.get("league") or "DEFAULT"
         hg = match["fthg"]
         ag = match["ftag"]
         hthg = match.get("hthg")
@@ -860,6 +980,20 @@ class TeamRatingState:
         ac = match.get("ac")
         hs = match.get("hs")
         as_ = match.get("as")
+
+        self.team_league[h] = lg
+        self.team_league[a] = lg
+        self.league_teams[lg].add(h)
+        self.league_teams[lg].add(a)
+
+        # Update rolling league baselines (slow EMA alpha=0.015)
+        la = 0.015
+        self.lg_hg[lg] = (1 - la) * self.lg_hg[lg] + la * hg
+        self.lg_ag[lg] = (1 - la) * self.lg_ag[lg] + la * ag
+        self.lg_hwin[lg] = (1 - la) * self.lg_hwin[lg] + la * (1.0 if hg > ag else 0.0)
+        self.lg_draw[lg] = (1 - la) * self.lg_draw[lg] + la * (1.0 if hg == ag else 0.0)
+        if hc is not None and ac is not None:
+            self.lg_corn[lg] = (1 - la) * self.lg_corn[lg] + la * (hc + ac)
 
         hxg = match.get("hxg")
         axg = match.get("axg")
@@ -877,6 +1011,11 @@ class TeamRatingState:
         self.def_home[h] = (1 - alpha) * self.def_home[h] + alpha * eff_ag
         self.att_away[a] = (1 - alpha) * self.att_away[a] + alpha * eff_ag
         self.def_away[a] = (1 - alpha) * self.def_away[a] + alpha * eff_hg
+
+        if hst is not None and hst > 0:
+            self.shot_conv[h] = 0.88 * self.shot_conv[h] + 0.12 * min(hg / hst, 1.0)
+        if ast is not None and ast > 0:
+            self.shot_conv[a] = 0.88 * self.shot_conv[a] + 0.12 * min(ag / ast, 1.0)
 
         if hthg is not None and htag is not None:
             self.ht_att_home[h] = (1 - alpha) * self.ht_att_home[h] + alpha * hthg
@@ -903,7 +1042,6 @@ class TeamRatingState:
             self.shots_for[h] = 0.85 * self.shots_for[h] + 0.15 * hs
             self.shots_for[a] = 0.85 * self.shots_for[a] + 0.15 * as_
 
-        # Pre-update Elo for Opponent-Adjusted Strength of Schedule
         opp_a_mult = self.elo[a] / 1500.0
         opp_h_mult = self.elo[h] / 1500.0
 
@@ -919,10 +1057,9 @@ class TeamRatingState:
         pts_a = 3 if ag > hg else (1 if hg == ag else 0)
         ht_pts_h = (3 if hthg > htag else (1 if hthg == htag else 0)) if (hthg is not None and htag is not None) else 1
         ht_pts_a = (3 if htag > hthg else (1 if hthg == htag else 0)) if (hthg is not None and htag is not None) else 1
-        corn_tot = float(hc + ac) if (hc is not None and ac is not None) else 9.8
+        corn_tot = float(hc + ac) if (hc is not None and ac is not None) else self.lg_corn[lg]
         sot_diff_h = (hst - ast) if (hst is not None and ast is not None) else (hg - ag) * 2.0
 
-        # Update consecutive streak
         if hg > ag:
             self.streak[h] = max(1, self.streak[h] + 1)
             self.streak[a] = min(-1, self.streak[a] - 1)
@@ -967,7 +1104,7 @@ class TeamRatingState:
 
 
 # ---------------------------------------------------------------------------
-# Main v3 5-Model Stacking Predictor + Parlay Engine
+# Main v4 6-Model Stacking Predictor + Parlay Engine
 # ---------------------------------------------------------------------------
 
 class FootballPredictorEngine:
@@ -975,21 +1112,30 @@ class FootballPredictorEngine:
         self.hub = hub
         self.state = TeamRatingState()
         self.scaler: Optional[StandardScalerNP] = None
+        self.scaler_inter: Optional[StandardScalerNP] = None
 
-        # 5-Model 1X2 Stacking Ensemble
+        # 6-Model 1X2 Stacking Ensemble
         self.m1_lr: Optional[SoftmaxLogisticModel] = None
-        self.m2_deep_mlp: Optional[DeepMLPClassifier] = None
-        self.m3_wide_mlp: Optional[NeuralNetClassifier] = None
-        self.m4_gbdt: Optional[Depth2GBDTNP] = None
-        self.stack_w_1x2: np.ndarray = np.array([0.30, 0.24, 0.18, 0.18, 0.10], dtype=float)
+        self.m2_inter_lr: Optional[SoftmaxLogisticModel] = None
+        self.m3_deep_mlp: Optional[DeepMLPClassifier] = None
+        self.m4_wide_mlp: Optional[NeuralNetClassifier] = None
+        self.m5_gbdt: Optional[Depth3GBDTNP] = None
+        self.stack_w_1x2: np.ndarray = np.array([0.28, 0.22, 0.16, 0.12, 0.17, 0.05], dtype=float)
         self.temp_1x2: float = 1.0
 
-        # 3-Model Over/Under 2.5 Ensemble
+        # 3-Model Over/Under 2.5 Stacking Ensemble
         self.ou_lr: Optional[SoftmaxLogisticModel] = None
         self.ou_mlp: Optional[NeuralNetClassifier] = None
-        self.ou_gbdt: Optional[Depth2GBDTNP] = None
+        self.ou_gbdt: Optional[Depth3GBDTNP] = None
         self.stack_w_ou: np.ndarray = np.array([0.40, 0.30, 0.30], dtype=float)
         self.temp_ou: float = 1.0
+
+        # 3-Model BTTS (兩隊都有入球) Stacking Ensemble
+        self.btts_lr: Optional[SoftmaxLogisticModel] = None
+        self.btts_mlp: Optional[NeuralNetClassifier] = None
+        self.btts_gbdt: Optional[Depth3GBDTNP] = None
+        self.stack_w_btts: np.ndarray = np.array([0.40, 0.30, 0.30], dtype=float)
+        self.temp_btts: float = 1.0
 
         # Half-Time 1X2 (FHA) Ensemble
         self.ht_lr: Optional[SoftmaxLogisticModel] = None
@@ -1014,6 +1160,7 @@ class FootballPredictorEngine:
         DC_rows: List[np.ndarray] = []
         y_1x2: List[int] = []
         y_ou: List[int] = []
+        y_btts: List[int] = []
         odds_1x2: List[Tuple[Optional[float], Optional[float], Optional[float]]] = []
         X_ht: List[np.ndarray] = []
         y_ht: List[int] = []
@@ -1024,7 +1171,7 @@ class FootballPredictorEngine:
             h, a = m["home_norm"], m["away_norm"]
             if state.matches_played[h] >= 4 and state.matches_played[a] >= 4:
                 feats, dc_p = state.build_features(
-                    h, a, m.get("oh"), m.get("od"), m.get("oa"),
+                    h, a, m.get("league"), m.get("oh"), m.get("od"), m.get("oa"),
                     m.get("oo"), m.get("ou"), m.get("iso_date")
                 )
                 X_rows.append(feats)
@@ -1032,6 +1179,7 @@ class FootballPredictorEngine:
                 hg, ag = m["fthg"], m["ftag"]
                 y_1x2.append(0 if hg > ag else (1 if hg == ag else 2))
                 y_ou.append(1 if (hg + ag) >= 3 else 0)
+                y_btts.append(1 if (hg >= 1 and ag >= 1) else 0)
                 odds_1x2.append((m.get("oh"), m.get("od"), m.get("oa")))
 
                 if m.get("hthg") is not None and m.get("htag") is not None:
@@ -1067,35 +1215,50 @@ class FootballPredictorEngine:
         DC = np.vstack(DC_rows)
         y1 = np.array(y_1x2, dtype=int)
         yo = np.array(y_ou, dtype=int)
+        yb = np.array(y_btts, dtype=int)
 
-        # Exponential time-decay sample weights (recent seasons weigh ~2.4x oldest season)
-        time_w = np.exp(np.linspace(-0.85, 0.0, n_samples))
+        # Exponential time-decay weights (recent seasons weighted ~2.5x oldest)
+        time_w = np.exp(np.linspace(-0.90, 0.0, n_samples))
 
         # Chronological 80/20 strictly out-of-sample validation split
         split = int(n_samples * 0.80)
         sc_val = StandardScalerNP()
         X_tr = sc_val.fit_transform(X[:split])
         X_val = sc_val.transform(X[split:])
+
+        sc_iv = StandardScalerNP()
+        Xi_tr = sc_iv.fit_transform(_augment_interactions(X[:split]))
+        Xi_val = sc_iv.transform(_augment_interactions(X[split:]))
+
         y1_tr, y1_val = y1[:split], y1[split:]
         yo_tr, yo_val = yo[:split], yo[split:]
+        yb_tr, yb_val = yb[:split], yb[split:]
         w_tr = time_w[:split]
         DC_val = DC[split:]
 
-        # Fit 4 diverse ML models + Dixon-Coles (Model 5) on chronological training split
-        v_m1 = SoftmaxLogisticModel(3, l2=12.0).fit(X_tr, y1_tr, w_tr)
-        v_m2 = DeepMLPClassifier(3, h1=22, h2=12, l2=30.0, seed=42).fit(X_tr, y1_tr, w_tr)
-        v_m3 = NeuralNetClassifier(3, hidden=20, l2=24.0, activation="softplus", seed=108).fit(X_tr, y1_tr, w_tr)
-        v_m4 = Depth2GBDTNP(3, n_estimators=85, lr=0.06, n_bins=8).fit(X_tr, y1_tr, w_tr)
+        # Auto-tune L2 regularization via internal chronological holdout (zero leakage into final val)
+        best_l2_1x2 = _select_best_l2(X_tr, y1_tr, w_tr, 3, [12.0, 30.0, 65.0, 120.0])
+        best_l2_inter = _select_best_l2(Xi_tr, y1_tr, w_tr, 3, [25.0, 60.0, 120.0, 220.0])
+        best_l2_ou = _select_best_l2(X_tr, yo_tr, w_tr, 2, [12.0, 30.0, 65.0, 120.0])
+        best_l2_btts = _select_best_l2(X_tr, yb_tr, w_tr, 2, [12.0, 30.0, 65.0, 120.0])
+
+        # Train 5 ML models + Dixon-Coles (Model 6) on chronological training split
+        v_m1 = SoftmaxLogisticModel(3, l2=best_l2_1x2).fit(X_tr, y1_tr, w_tr)
+        v_m2 = SoftmaxLogisticModel(3, l2=best_l2_inter).fit(Xi_tr, y1_tr, w_tr)
+        v_m3 = DeepMLPClassifier(3, h1=24, h2=12, l2=48.0, seed=42).fit(X_tr, y1_tr, w_tr)
+        v_m4 = NeuralNetClassifier(3, hidden=22, l2=40.0, activation="softplus", seed=108).fit(X_tr, y1_tr, w_tr)
+        v_m5 = Depth3GBDTNP(3, n_estimators=65, lr=0.055, n_bins=8).fit(X_tr, y1_tr, w_tr)
 
         val_list_1x2 = [
             v_m1.predict_proba(X_val),
-            v_m2.predict_proba(X_val),
+            v_m2.predict_proba(Xi_val),
             v_m3.predict_proba(X_val),
             v_m4.predict_proba(X_val),
+            v_m5.predict_proba(X_val),
             DC_val,
         ]
-        # Auto-optimize stacking weights & calibration temperature on unseen validation matches
-        self.stack_w_1x2 = _fit_stacking_weights(y1_val, val_list_1x2)
+        # Auto-optimize 6-model stacking weights & temperature scaling
+        self.stack_w_1x2 = _fit_stacking_weights(y1_val, val_list_1x2, floor=0.02)
         raw_val_1x2 = sum(wi * pi for wi, pi in zip(self.stack_w_1x2, val_list_1x2))
         self.temp_1x2 = _fit_temperature(y1_val, raw_val_1x2)
         cal_val_1x2 = _apply_temperature(raw_val_1x2, self.temp_1x2)
@@ -1103,70 +1266,119 @@ class FootballPredictorEngine:
         acc_1x2 = float(np.mean(np.argmax(cal_val_1x2, axis=1) == y1_val))
         ll_1x2 = _log_loss_score(y1_val, cal_val_1x2)
         brier_1x2 = _brier_score(y1_val, cal_val_1x2)
+        ece_1x2 = _ece_score(y1_val, cal_val_1x2)
 
-        # High-consensus (4/4 ML unanimous + >= 58% calibrated prob) validation accuracy
-        preds_ml = np.stack([np.argmax(p, axis=1) for p in val_list_1x2[:4]], axis=0)
+        # High-consensus validation accuracy (5/5 ML unanimous + >= 58% calibrated probability)
+        preds_ml = np.stack([np.argmax(p, axis=1) for p in val_list_1x2[:5]], axis=0)
         unanimous = (
             (preds_ml[0] == preds_ml[1])
             & (preds_ml[1] == preds_ml[2])
             & (preds_ml[2] == preds_ml[3])
+            & (preds_ml[3] == preds_ml[4])
             & (np.max(cal_val_1x2, axis=1) >= 0.58)
         )
         high_conf_acc = float(np.mean(np.argmax(cal_val_1x2[unanimous], axis=1) == y1_val[unanimous])) if np.sum(unanimous) >= 20 else acc_1x2
         high_conf_n = int(np.sum(unanimous))
 
+        # Simulated flat-stake backtest on unseen validation matches (moderate odds 1.50-3.80, positive EV >= +4%)
+        val_odds = odds_1x2[split:]
+        ev_bets = ev_wins = 0
+        ev_profit = 0.0
+        for idx_v, (oh_v, od_v, oa_v) in enumerate(val_odds):
+            if not (oh_v and od_v and oa_v):
+                continue
+            pv = cal_val_1x2[idx_v]
+            best_c = -1
+            best_ev_v = 0.04
+            best_odd_v = 0.0
+            for ci, od_c in enumerate((oh_v, od_v, oa_v)):
+                if 1.45 <= od_c <= 3.80:
+                    ev_c = pv[ci] * od_c - 1.0
+                    if ev_c > best_ev_v:
+                        best_ev_v = ev_c
+                        best_c = ci
+                        best_odd_v = od_c
+            if best_c >= 0:
+                ev_bets += 1
+                if y1_val[idx_v] == best_c:
+                    ev_wins += 1
+                    ev_profit += (best_odd_v - 1.0)
+                else:
+                    ev_profit -= 1.0
+
         # Over/Under 2.5 3-Model Stacking Ensemble
-        v_ou1 = SoftmaxLogisticModel(2, l2=12.0).fit(X_tr, yo_tr, w_tr)
-        v_ou2 = NeuralNetClassifier(2, hidden=16, l2=22.0, activation="tanh", seed=7).fit(X_tr, yo_tr, w_tr)
-        v_ou3 = Depth2GBDTNP(2, n_estimators=70, lr=0.06, n_bins=8).fit(X_tr, yo_tr, w_tr)
+        v_ou1 = SoftmaxLogisticModel(2, l2=best_l2_ou).fit(X_tr, yo_tr, w_tr)
+        v_ou2 = NeuralNetClassifier(2, hidden=18, l2=35.0, activation="tanh", seed=7).fit(X_tr, yo_tr, w_tr)
+        v_ou3 = Depth3GBDTNP(2, n_estimators=55, lr=0.055, n_bins=8).fit(X_tr, yo_tr, w_tr)
         val_list_ou = [v_ou1.predict_proba(X_val), v_ou2.predict_proba(X_val), v_ou3.predict_proba(X_val)]
-        self.stack_w_ou = _fit_stacking_weights(yo_val, val_list_ou)
+        self.stack_w_ou = _fit_stacking_weights(yo_val, val_list_ou, floor=0.05)
         raw_val_ou = sum(wi * pi for wi, pi in zip(self.stack_w_ou, val_list_ou))
         self.temp_ou = _fit_temperature(yo_val, raw_val_ou)
         cal_val_ou = _apply_temperature(raw_val_ou, self.temp_ou)
         acc_ou = float(np.mean(np.argmax(cal_val_ou, axis=1) == yo_val))
+        ll_ou = _log_loss_score(yo_val, cal_val_ou)
 
-        # Refit final production models on 100% of 6-season historical matches with time-decay weights
+        # BTTS (兩隊都有入球) Dedicated 3-Model Stacking Ensemble
+        v_bt1 = SoftmaxLogisticModel(2, l2=best_l2_btts).fit(X_tr, yb_tr, w_tr)
+        v_bt2 = NeuralNetClassifier(2, hidden=16, l2=35.0, activation="tanh", seed=23).fit(X_tr, yb_tr, w_tr)
+        v_bt3 = Depth3GBDTNP(2, n_estimators=50, lr=0.055, n_bins=8).fit(X_tr, yb_tr, w_tr)
+        val_list_bt = [v_bt1.predict_proba(X_val), v_bt2.predict_proba(X_val), v_bt3.predict_proba(X_val)]
+        self.stack_w_btts = _fit_stacking_weights(yb_val, val_list_bt, floor=0.05)
+        raw_val_bt = sum(wi * pi for wi, pi in zip(self.stack_w_btts, val_list_bt))
+        self.temp_btts = _fit_temperature(yb_val, raw_val_bt)
+        cal_val_bt = _apply_temperature(raw_val_bt, self.temp_btts)
+        acc_btts = float(np.mean(np.argmax(cal_val_bt, axis=1) == yb_val))
+
+        # Refit final production models on 100% of 6-season historical matches
         self.scaler = StandardScalerNP()
         X_all = self.scaler.fit_transform(X)
-        self.m1_lr = SoftmaxLogisticModel(3, l2=12.0).fit(X_all, y1, time_w)
-        self.m2_deep_mlp = DeepMLPClassifier(3, h1=22, h2=12, l2=30.0, seed=42).fit(X_all, y1, time_w)
-        self.m3_wide_mlp = NeuralNetClassifier(3, hidden=20, l2=24.0, activation="softplus", seed=108).fit(X_all, y1, time_w)
-        self.m4_gbdt = Depth2GBDTNP(3, n_estimators=85, lr=0.06, n_bins=8).fit(X_all, y1, time_w)
+        self.scaler_inter = StandardScalerNP()
+        Xi_all = self.scaler_inter.fit_transform(_augment_interactions(X))
 
-        self.ou_lr = SoftmaxLogisticModel(2, l2=12.0).fit(X_all, yo, time_w)
-        self.ou_mlp = NeuralNetClassifier(2, hidden=16, l2=22.0, activation="tanh", seed=7).fit(X_all, yo, time_w)
-        self.ou_gbdt = Depth2GBDTNP(2, n_estimators=70, lr=0.06, n_bins=8).fit(X_all, yo, time_w)
+        self.m1_lr = SoftmaxLogisticModel(3, l2=best_l2_1x2).fit(X_all, y1, time_w)
+        self.m2_inter_lr = SoftmaxLogisticModel(3, l2=best_l2_inter).fit(Xi_all, y1, time_w)
+        self.m3_deep_mlp = DeepMLPClassifier(3, h1=24, h2=12, l2=48.0, seed=42).fit(X_all, y1, time_w)
+        self.m4_wide_mlp = NeuralNetClassifier(3, hidden=22, l2=40.0, activation="softplus", seed=108).fit(X_all, y1, time_w)
+        self.m5_gbdt = Depth3GBDTNP(3, n_estimators=65, lr=0.055, n_bins=8).fit(X_all, y1, time_w)
+
+        self.ou_lr = SoftmaxLogisticModel(2, l2=best_l2_ou).fit(X_all, yo, time_w)
+        self.ou_mlp = NeuralNetClassifier(2, hidden=18, l2=35.0, activation="tanh", seed=7).fit(X_all, yo, time_w)
+        self.ou_gbdt = Depth3GBDTNP(2, n_estimators=55, lr=0.055, n_bins=8).fit(X_all, yo, time_w)
+
+        self.btts_lr = SoftmaxLogisticModel(2, l2=best_l2_btts).fit(X_all, yb, time_w)
+        self.btts_mlp = NeuralNetClassifier(2, hidden=16, l2=35.0, activation="tanh", seed=23).fit(X_all, yb, time_w)
+        self.btts_gbdt = Depth3GBDTNP(2, n_estimators=50, lr=0.055, n_bins=8).fit(X_all, yb, time_w)
 
         # Half-Time 1X2 (FHA) Ensemble
         acc_ht = 0.0
         if len(X_ht) >= 300:
             Xht_s = self.scaler.transform(np.vstack(X_ht))
             yht_arr = np.array(y_ht, dtype=int)
-            w_ht = np.exp(np.linspace(-0.85, 0.0, len(Xht_s)))
+            w_ht = np.exp(np.linspace(-0.90, 0.0, len(Xht_s)))
             sp_ht = int(len(Xht_s) * 0.80)
-            ht1_v = SoftmaxLogisticModel(3, l2=12.0).fit(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht])
-            ht2_v = NeuralNetClassifier(3, hidden=14, l2=20.0, activation="tanh", seed=19).fit(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht])
+            best_l2_ht = _select_best_l2(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht], 3, [15.0, 40.0, 90.0])
+            ht1_v = SoftmaxLogisticModel(3, l2=best_l2_ht).fit(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht])
+            ht2_v = NeuralNetClassifier(3, hidden=16, l2=32.0, activation="tanh", seed=19).fit(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht])
             p_ht_v = 0.55 * ht1_v.predict_proba(Xht_s[sp_ht:]) + 0.45 * ht2_v.predict_proba(Xht_s[sp_ht:])
             self.temp_ht = _fit_temperature(yht_arr[sp_ht:], p_ht_v)
             acc_ht = float(np.mean(np.argmax(_apply_temperature(p_ht_v, self.temp_ht), axis=1) == yht_arr[sp_ht:]))
-            self.ht_lr = SoftmaxLogisticModel(3, l2=12.0).fit(Xht_s, yht_arr, w_ht)
-            self.ht_mlp = NeuralNetClassifier(3, hidden=14, l2=20.0, activation="tanh", seed=19).fit(Xht_s, yht_arr, w_ht)
+            self.ht_lr = SoftmaxLogisticModel(3, l2=best_l2_ht).fit(Xht_s, yht_arr, w_ht)
+            self.ht_mlp = NeuralNetClassifier(3, hidden=16, l2=32.0, activation="tanh", seed=19).fit(Xht_s, yht_arr, w_ht)
 
         # Corner Total Regression
         corn_mae = 0.0
         if len(X_corn) >= 300:
             Xc_s = self.scaler.transform(np.vstack(X_corn))
             yc_arr = np.array(y_corn, dtype=float)
-            w_c = np.exp(np.linspace(-0.85, 0.0, len(Xc_s)))
+            w_c = np.exp(np.linspace(-0.90, 0.0, len(Xc_s)))
             sp_c = int(len(Xc_s) * 0.80)
-            c_val = RidgeRegressorNP(l2=45.0).fit(Xc_s[:sp_c], yc_arr[:sp_c], w_c[:sp_c])
+            c_val = RidgeRegressorNP(l2=60.0).fit(Xc_s[:sp_c], yc_arr[:sp_c], w_c[:sp_c])
             corn_mae = float(np.mean(np.abs(c_val.predict(Xc_s[sp_c:]) - yc_arr[sp_c:])))
-            self.corn_reg = RidgeRegressorNP(l2=45.0).fit(Xc_s, yc_arr, w_c)
+            self.corn_reg = RidgeRegressorNP(l2=60.0).fit(Xc_s, yc_arr, w_c)
 
         self.metrics = {
-            "status": "trained_v3",
-            "ensemble_models": 5,
+            "status": "trained_v4",
+            "ensemble_models": 6,
             "features_count": int(X.shape[1]),
             "total_historical_matches": len(matches),
             "training_samples": n_samples,
@@ -1176,12 +1388,19 @@ class FootballPredictorEngine:
             "high_consensus_samples": high_conf_n,
             "val_log_loss_1x2": round(ll_1x2, 4),
             "val_brier_1x2": round(brier_1x2, 4),
+            "val_ece_1x2": round(ece_1x2 * 100.0, 2),
             "val_accuracy_ou25": round(acc_ou * 100.0, 1),
+            "val_log_loss_ou25": round(ll_ou, 4),
+            "val_accuracy_btts": round(acc_btts * 100.0, 1),
             "val_accuracy_ht": round(acc_ht * 100.0, 1),
             "val_corner_mae": round(corn_mae, 2),
+            "val_ev_bets": ev_bets,
+            "val_ev_hit_rate": round((ev_wins / ev_bets) * 100.0, 1) if ev_bets else 0.0,
+            "val_ev_roi": round((ev_profit / ev_bets) * 100.0, 1) if ev_bets else 0.0,
+            "tuned_l2": {"1x2": best_l2_1x2, "inter": best_l2_inter, "ou25": best_l2_ou, "btts": best_l2_btts},
             "stack_weights_1x2": [round(float(x), 3) for x in self.stack_w_1x2],
             "teams_tracked": len(state.matches_played),
-            "espn_teams_tracked": len(self.hub.espn_standings),
+            "espn_teams_tracked": len(self.hub.espn_standings) + len(self.hub.espn_womens_standings),
         }
 
         self._save_weights(n_samples)
@@ -1191,25 +1410,33 @@ class FootballPredictorEngine:
     def _save_weights(self, n_samples: int) -> None:
         try:
             payload = {
-                "scaler_mean": self.scaler.mean,
-                "scaler_std": self.scaler.std,
+                "scaler_mean": self.scaler.mean, "scaler_std": self.scaler.std,
+                "sc_i_mean": self.scaler_inter.mean, "sc_i_std": self.scaler_inter.std,
                 "stack_w_1x2": self.stack_w_1x2,
                 "stack_w_ou": self.stack_w_ou,
+                "stack_w_btts": self.stack_w_btts,
                 "m1_W": self.m1_lr.W, "m1_b": self.m1_lr.b,
-                "m2_W1": self.m2_deep_mlp.W1, "m2_b1": self.m2_deep_mlp.b1,
-                "m2_W2": self.m2_deep_mlp.W2, "m2_b2": self.m2_deep_mlp.b2,
-                "m2_W3": self.m2_deep_mlp.W3, "m2_b3": self.m2_deep_mlp.b3,
-                "m3_W1": self.m3_wide_mlp.W1, "m3_b1": self.m3_wide_mlp.b1,
-                "m3_W2": self.m3_wide_mlp.W2, "m3_b2": self.m3_wide_mlp.b2,
-                "m4_init": self.m4_gbdt.init_logits,
-                "m4_sf": self.m4_gbdt.split_feat, "m4_st": self.m4_gbdt.split_thresh,
-                "m4_lv": self.m4_gbdt.leaf_vals,
+                "m2_W": self.m2_inter_lr.W, "m2_b": self.m2_inter_lr.b,
+                "m3_W1": self.m3_deep_mlp.W1, "m3_b1": self.m3_deep_mlp.b1,
+                "m3_W2": self.m3_deep_mlp.W2, "m3_b2": self.m3_deep_mlp.b2,
+                "m3_W3": self.m3_deep_mlp.W3, "m3_b3": self.m3_deep_mlp.b3,
+                "m4_W1": self.m4_wide_mlp.W1, "m4_b1": self.m4_wide_mlp.b1,
+                "m4_W2": self.m4_wide_mlp.W2, "m4_b2": self.m4_wide_mlp.b2,
+                "m5_init": self.m5_gbdt.init_logits,
+                "m5_sf": self.m5_gbdt.split_feat, "m5_st": self.m5_gbdt.split_thresh,
+                "m5_lv": self.m5_gbdt.leaf_vals,
                 "ou_lr_W": self.ou_lr.W, "ou_lr_b": self.ou_lr.b,
                 "ou_mlp_W1": self.ou_mlp.W1, "ou_mlp_b1": self.ou_mlp.b1,
                 "ou_mlp_W2": self.ou_mlp.W2, "ou_mlp_b2": self.ou_mlp.b2,
                 "ou_gb_init": self.ou_gbdt.init_logits,
                 "ou_gb_sf": self.ou_gbdt.split_feat, "ou_gb_st": self.ou_gbdt.split_thresh,
                 "ou_gb_lv": self.ou_gbdt.leaf_vals,
+                "bt_lr_W": self.btts_lr.W, "bt_lr_b": self.btts_lr.b,
+                "bt_mlp_W1": self.btts_mlp.W1, "bt_mlp_b1": self.btts_mlp.b1,
+                "bt_mlp_W2": self.btts_mlp.W2, "bt_mlp_b2": self.btts_mlp.b2,
+                "bt_gb_init": self.btts_gbdt.init_logits,
+                "bt_gb_sf": self.btts_gbdt.split_feat, "bt_gb_st": self.btts_gbdt.split_thresh,
+                "bt_gb_lv": self.btts_gbdt.leaf_vals,
             }
             if self.ht_lr and self.ht_mlp:
                 payload.update({
@@ -1225,6 +1452,7 @@ class FootballPredictorEngine:
                     "n_samples": n_samples,
                     "temp_1x2": self.temp_1x2,
                     "temp_ou": self.temp_ou,
+                    "temp_btts": self.temp_btts,
                     "temp_ht": self.temp_ht,
                     "metrics": self.metrics,
                 }, f)
@@ -1233,29 +1461,35 @@ class FootballPredictorEngine:
 
     def _load_weights(self, w: Any, meta: Dict[str, Any]) -> None:
         self.scaler = StandardScalerNP(w["scaler_mean"], w["scaler_std"])
+        self.scaler_inter = StandardScalerNP(w["sc_i_mean"], w["sc_i_std"])
         self.stack_w_1x2 = w["stack_w_1x2"]
         self.stack_w_ou = w["stack_w_ou"]
+        self.stack_w_btts = w["stack_w_btts"]
         self.temp_1x2 = float(meta.get("temp_1x2", 1.0))
         self.temp_ou = float(meta.get("temp_ou", 1.0))
+        self.temp_btts = float(meta.get("temp_btts", 1.0))
         self.temp_ht = float(meta.get("temp_ht", 1.0))
         self.metrics = meta["metrics"]
 
         self.m1_lr = SoftmaxLogisticModel(3)
         self.m1_lr.W, self.m1_lr.b = w["m1_W"], w["m1_b"]
 
-        self.m2_deep_mlp = DeepMLPClassifier(3, h1=w["m2_W1"].shape[1], h2=w["m2_W2"].shape[1])
-        self.m2_deep_mlp.W1, self.m2_deep_mlp.b1 = w["m2_W1"], w["m2_b1"]
-        self.m2_deep_mlp.W2, self.m2_deep_mlp.b2 = w["m2_W2"], w["m2_b2"]
-        self.m2_deep_mlp.W3, self.m2_deep_mlp.b3 = w["m2_W3"], w["m2_b3"]
+        self.m2_inter_lr = SoftmaxLogisticModel(3)
+        self.m2_inter_lr.W, self.m2_inter_lr.b = w["m2_W"], w["m2_b"]
 
-        self.m3_wide_mlp = NeuralNetClassifier(3, hidden=w["m3_W1"].shape[1], activation="softplus")
-        self.m3_wide_mlp.W1, self.m3_wide_mlp.b1, self.m3_wide_mlp.W2, self.m3_wide_mlp.b2 = (
-            w["m3_W1"], w["m3_b1"], w["m3_W2"], w["m3_b2"]
+        self.m3_deep_mlp = DeepMLPClassifier(3, h1=w["m3_W1"].shape[1], h2=w["m3_W2"].shape[1])
+        self.m3_deep_mlp.W1, self.m3_deep_mlp.b1 = w["m3_W1"], w["m3_b1"]
+        self.m3_deep_mlp.W2, self.m3_deep_mlp.b2 = w["m3_W2"], w["m3_b2"]
+        self.m3_deep_mlp.W3, self.m3_deep_mlp.b3 = w["m3_W3"], w["m3_b3"]
+
+        self.m4_wide_mlp = NeuralNetClassifier(3, hidden=w["m4_W1"].shape[1], activation="softplus")
+        self.m4_wide_mlp.W1, self.m4_wide_mlp.b1, self.m4_wide_mlp.W2, self.m4_wide_mlp.b2 = (
+            w["m4_W1"], w["m4_b1"], w["m4_W2"], w["m4_b2"]
         )
 
-        self.m4_gbdt = Depth2GBDTNP(3, n_estimators=w["m4_sf"].shape[0], lr=0.06)
-        self.m4_gbdt.init_logits = w["m4_init"]
-        self.m4_gbdt.split_feat, self.m4_gbdt.split_thresh, self.m4_gbdt.leaf_vals = w["m4_sf"], w["m4_st"], w["m4_lv"]
+        self.m5_gbdt = Depth3GBDTNP(3, n_estimators=w["m5_sf"].shape[0], lr=0.055)
+        self.m5_gbdt.init_logits = w["m5_init"]
+        self.m5_gbdt.split_feat, self.m5_gbdt.split_thresh, self.m5_gbdt.leaf_vals = w["m5_sf"], w["m5_st"], w["m5_lv"]
 
         self.ou_lr = SoftmaxLogisticModel(2)
         self.ou_lr.W, self.ou_lr.b = w["ou_lr_W"], w["ou_lr_b"]
@@ -1265,9 +1499,21 @@ class FootballPredictorEngine:
             w["ou_mlp_W1"], w["ou_mlp_b1"], w["ou_mlp_W2"], w["ou_mlp_b2"]
         )
 
-        self.ou_gbdt = Depth2GBDTNP(2, n_estimators=w["ou_gb_sf"].shape[0], lr=0.06)
+        self.ou_gbdt = Depth3GBDTNP(2, n_estimators=w["ou_gb_sf"].shape[0], lr=0.055)
         self.ou_gbdt.init_logits = w["ou_gb_init"]
         self.ou_gbdt.split_feat, self.ou_gbdt.split_thresh, self.ou_gbdt.leaf_vals = w["ou_gb_sf"], w["ou_gb_st"], w["ou_gb_lv"]
+
+        self.btts_lr = SoftmaxLogisticModel(2)
+        self.btts_lr.W, self.btts_lr.b = w["bt_lr_W"], w["bt_lr_b"]
+
+        self.btts_mlp = NeuralNetClassifier(2, hidden=w["bt_mlp_W1"].shape[1], activation="tanh")
+        self.btts_mlp.W1, self.btts_mlp.b1, self.btts_mlp.W2, self.btts_mlp.b2 = (
+            w["bt_mlp_W1"], w["bt_mlp_b1"], w["bt_mlp_W2"], w["bt_mlp_b2"]
+        )
+
+        self.btts_gbdt = Depth3GBDTNP(2, n_estimators=w["bt_gb_sf"].shape[0], lr=0.055)
+        self.btts_gbdt.init_logits = w["bt_gb_init"]
+        self.btts_gbdt.split_feat, self.btts_gbdt.split_thresh, self.btts_gbdt.leaf_vals = w["bt_gb_sf"], w["bt_gb_st"], w["bt_gb_lv"]
 
         if "ht_lr_W" in w:
             self.ht_lr = SoftmaxLogisticModel(3)
@@ -1281,8 +1527,33 @@ class FootballPredictorEngine:
             self.corn_reg.w = w["corn_w"]
             self.corn_reg.b = float(w["corn_b"][0])
 
+    def _resolve_hist_team(self, team_en: str, tourn_code: str, is_womens: bool) -> Optional[str]:
+        """League-scoped historical team matcher to prevent cross-league false positives (e.g. Port FC -> FC Porto)."""
+        if is_womens:
+            return None
+        fd_lg = HKJC_TO_FD_LEAGUE.get(tourn_code)
+        if fd_lg and fd_lg in self.state.league_teams:
+            k = best_team_match(team_en, list(self.state.league_teams[fd_lg]), min_score=0.76)
+            if k:
+                return k
+            # Also allow adjacent divisions in same country (promoted/relegated teams!)
+            country_prefix = fd_lg[0] if len(fd_lg) == 2 and fd_lg[1].isdigit() else fd_lg[:2]
+            neighbor_keys = []
+            for lg_k, tset in self.state.league_teams.items():
+                if lg_k.startswith(country_prefix):
+                    neighbor_keys.extend(tset)
+            if neighbor_keys:
+                k = best_team_match(team_en, neighbor_keys, min_score=0.80)
+                if k:
+                    return k
+
+        # Only fall back to global historical DB for European/international cups (UCL/UEL) or unmapped major leagues
+        if tourn_code in {"UCL", "UEL", "ECL", "FAC", "EFL", ""}:
+            return best_team_match(team_en, list(self.state.matches_played.keys()), min_score=0.86)
+        return None
+
     # -----------------------------------------------------------------------
-    # Analyze a Single Live Match (All 7 Markets + 5-Model Consensus)
+    # Analyze a Single Live Match (All 7 Markets + 6-Model Consensus)
     # -----------------------------------------------------------------------
 
     def analyze_match(self, match: Dict[str, Any]) -> Dict[str, Any]:
@@ -1306,15 +1577,10 @@ class FootballPredictorEngine:
             or "女" in away_ch
         )
 
-        hist_keys = list(self.state.matches_played.keys())
-        espn_keys = list(self.hub.espn_standings.keys())
-
-        h_hist = None if is_womens else best_team_match(home_en, hist_keys)
-        a_hist = None if is_womens else best_team_match(away_en, hist_keys)
-        h_espn_key = None if is_womens else best_team_match(home_en, espn_keys)
-        a_espn_key = None if is_womens else best_team_match(away_en, espn_keys)
-        h_espn = self.hub.espn_standings.get(h_espn_key) if h_espn_key else None
-        a_espn = self.hub.espn_standings.get(a_espn_key) if a_espn_key else None
+        h_hist = self._resolve_hist_team(home_en, tourn_code, is_womens)
+        a_hist = self._resolve_hist_team(away_en, tourn_code, is_womens)
+        h_espn = self.hub.lookup_espn_standing(home_en, tourn_code, is_womens=is_womens)
+        a_espn = self.hub.lookup_espn_standing(away_en, tourn_code, is_womens=is_womens)
 
         has_full_hist = bool(
             h_hist and a_hist
@@ -1356,7 +1622,7 @@ class FootballPredictorEngine:
 
         if has_full_hist:
             data_level = "full_ml"
-            data_badge = "6季大數據 + 5模型深度ML" if has_espn else "6季歷史數據 + 5模型深度ML"
+            data_badge = "6季大數據 + 6模型ML v4" if has_espn else "6季歷史數據 + 6模型ML v4"
             stat_lh = 0.52 * self.state.att_home[h_hist] + 0.48 * self.state.def_away[a_hist]
             stat_la = 0.52 * self.state.att_away[a_hist] + 0.48 * self.state.def_home[h_hist]
             if has_espn:
@@ -1366,7 +1632,7 @@ class FootballPredictorEngine:
                 stat_la = 0.72 * stat_la + 0.28 * espn_la
         elif has_espn:
             data_level = "espn_stats"
-            data_badge = "聯賽積分數據 + 泊松入球模型"
+            data_badge = "即時聯賽積分 + 泊松入球模型"
             stat_lh = 0.5 * (h_espn["gf_pg"] * 1.10 + a_espn["ga_pg"] * 1.06)
             stat_la = 0.5 * (a_espn["gf_pg"] * 0.92 + h_espn["ga_pg"] * 0.94)
 
@@ -1377,11 +1643,8 @@ class FootballPredictorEngine:
         i_idx, j_idx = np.indices(stat_mat.shape)
         sp_o25 = float(np.sum(stat_mat[(i_idx + j_idx) > 2.5]))
 
-        # Run 5-Model Stacking Ensemble + Consensus Check
-        ml_1x2 = None
-        ml_o25 = None
-        ml_ht = None
-        ml_corn_pred = None
+        # Run 6-Model Stacking Ensemble + Consensus Check
+        ml_1x2 = ml_o25 = ml_btts = ml_ht = ml_corn_pred = None
         consensus_info = {
             "agreement": 2, "total": 2, "spread_pct": 4.0,
             "stable": True, "label": "盤口＋統計模型一致", "penalty": 0.0,
@@ -1391,36 +1654,43 @@ class FootballPredictorEngine:
             oh = had["H"] if had else None
             od = had["D"] if had else None
             oa = had["A"] if had else None
+            fd_lg = HKJC_TO_FD_LEAGUE.get(tourn_code) or self.state.team_league.get(h_hist)
             raw_feats, dc_prior = self.state.build_features(
-                h_hist, a_hist, oh, od, oa, oo_25, ou_25, match.get("kickOffTime")
+                h_hist, a_hist, fd_lg, oh, od, oa, oo_25, ou_25, match.get("kickOffTime")
             )
             feats = self.scaler.transform(raw_feats.reshape(1, -1))
+            feats_i = self.scaler_inter.transform(_augment_interactions(raw_feats.reshape(1, -1)))
+
             p_m1 = self.m1_lr.predict_proba(feats)[0]
-            p_m2 = self.m2_deep_mlp.predict_proba(feats)[0]
-            p_m3 = self.m3_wide_mlp.predict_proba(feats)[0]
-            p_m4 = self.m4_gbdt.predict_proba(feats)[0]
-            p_m5 = dc_prior
+            p_m2 = self.m2_inter_lr.predict_proba(feats_i)[0]
+            p_m3 = self.m3_deep_mlp.predict_proba(feats)[0]
+            p_m4 = self.m4_wide_mlp.predict_proba(feats)[0]
+            p_m5 = self.m5_gbdt.predict_proba(feats)[0]
+            p_m6 = dc_prior
 
             w = self.stack_w_1x2
-            raw_ens = (w[0] * p_m1 + w[1] * p_m2 + w[2] * p_m3 + w[3] * p_m4 + w[4] * p_m5).reshape(1, -1)
+            raw_ens = (
+                w[0] * p_m1 + w[1] * p_m2 + w[2] * p_m3
+                + w[3] * p_m4 + w[4] * p_m5 + w[5] * p_m6
+            ).reshape(1, -1)
             cal_ens = _apply_temperature(raw_ens, self.temp_1x2)[0]
             ml_1x2 = (float(cal_ens[0]), float(cal_ens[1]), float(cal_ens[2]))
 
             top_cls = int(np.argmax(cal_ens))
-            all_5 = (p_m1, p_m2, p_m3, p_m4, p_m5)
-            agree = sum(1 for p in all_5 if int(np.argmax(p)) == top_cls)
-            cls_probs = [float(p[top_cls]) for p in (p_m1, p_m2, p_m3, p_m4)]
+            all_6 = (p_m1, p_m2, p_m3, p_m4, p_m5, p_m6)
+            agree = sum(1 for p in all_6 if int(np.argmax(p)) == top_cls)
+            cls_probs = [float(p[top_cls]) for p in (p_m1, p_m2, p_m3, p_m4, p_m5)]
             spread = (max(cls_probs) - min(cls_probs)) * 100.0
-            if agree == 5 and spread <= 9.0:
-                c_label, stable, pen = "5/5 模型高度一致", True, 5.0
-            elif agree >= 4 and spread <= 12.0:
-                c_label, stable, pen = f"{agree}/5 模型一致睇好", True, 2.5
-            elif agree >= 3 and spread <= 14.0:
-                c_label, stable, pen = f"{agree}/5 模型偏向一致", True, 0.0
+            if agree == 6 and spread <= 9.0:
+                c_label, stable, pen = "6/6 模型高度一致", True, 5.5
+            elif agree >= 5 and spread <= 12.0:
+                c_label, stable, pen = f"{agree}/6 模型一致睇好", True, 3.0
+            elif agree >= 4 and spread <= 14.0:
+                c_label, stable, pen = f"{agree}/6 模型偏向一致", True, 0.5
             else:
-                c_label, stable, pen = f"模型有分歧 ({agree}/5)，建議減注", False, -8.0
+                c_label, stable, pen = f"模型有分歧 ({agree}/6)，建議減注", False, -8.0
             consensus_info = {
-                "agreement": agree, "total": 5, "spread_pct": round(spread, 1),
+                "agreement": agree, "total": 6, "spread_pct": round(spread, 1),
                 "stable": stable, "label": c_label, "penalty": pen,
             }
 
@@ -1430,8 +1700,15 @@ class FootballPredictorEngine:
                 + wo[1] * self.ou_mlp.predict_proba(feats)
                 + wo[2] * self.ou_gbdt.predict_proba(feats)
             )
-            cal_ou = _apply_temperature(raw_ou, self.temp_ou)[0]
-            ml_o25 = float(cal_ou[1])
+            ml_o25 = float(_apply_temperature(raw_ou, self.temp_ou)[0, 1])
+
+            wb = self.stack_w_btts
+            raw_bt = (
+                wb[0] * self.btts_lr.predict_proba(feats)
+                + wb[1] * self.btts_mlp.predict_proba(feats)
+                + wb[2] * self.btts_gbdt.predict_proba(feats)
+            )
+            ml_btts = float(_apply_temperature(raw_bt, self.temp_btts)[0, 1])
 
             if self.ht_lr and self.ht_mlp:
                 raw_ht = 0.55 * self.ht_lr.predict_proba(feats) + 0.45 * self.ht_mlp.predict_proba(feats)
@@ -1442,11 +1719,11 @@ class FootballPredictorEngine:
                 ml_corn_pred = float(np.clip(self.corn_reg.predict(feats)[0], 6.5, 14.5))
 
         if data_level == "full_ml" and ml_1x2 is not None:
-            final_h = 0.65 * ml_1x2[0] + 0.15 * sp_h + 0.20 * mp_h
-            final_d = 0.65 * ml_1x2[1] + 0.15 * sp_d + 0.20 * mp_d
-            final_a = 0.65 * ml_1x2[2] + 0.15 * sp_a + 0.20 * mp_a
+            final_h = 0.72 * ml_1x2[0] + 0.10 * sp_h + 0.18 * mp_h
+            final_d = 0.72 * ml_1x2[1] + 0.10 * sp_d + 0.18 * mp_d
+            final_a = 0.72 * ml_1x2[2] + 0.10 * sp_a + 0.18 * mp_a
             mkt_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
-            final_o25 = 0.58 * ml_o25 + 0.20 * sp_o25 + 0.22 * mkt_o25
+            final_o25 = 0.64 * ml_o25 + 0.16 * sp_o25 + 0.20 * mkt_o25
             blend_lh = 0.55 * stat_lh + 0.45 * mkt_lh
             blend_la = 0.55 * stat_la + 0.45 * mkt_la
         elif data_level == "espn_stats":
@@ -1472,7 +1749,8 @@ class FootballPredictorEngine:
 
         exp_home_goals = float(np.sum(i_idx * final_mat))
         exp_away_goals = float(np.sum(j_idx * final_mat))
-        btts_prob = float(np.sum(final_mat[(i_idx >= 1) & (j_idx >= 1)]))
+        mat_btts = float(np.sum(final_mat[(i_idx >= 1) & (j_idx >= 1)]))
+        btts_prob = (0.62 * ml_btts + 0.38 * mat_btts) if ml_btts is not None else mat_btts
 
         goal_tot_pmf = np.zeros(2 * MAX_GOALS + 1, dtype=float)
         for gi in range(MAX_GOALS + 1):
@@ -1651,8 +1929,14 @@ class FootballPredictorEngine:
             value_pick = val_pool[0]
 
         confidence = self._compute_confidence(best_pick, data_level, consensus_info)
-        home_profile = self._build_team_profile(home_ch, home_en, h_hist, h_espn, match.get("kickOffTime"))
-        away_profile = self._build_team_profile(away_ch, away_en, a_hist, a_espn, match.get("kickOffTime"))
+        home_profile = self._build_team_profile(
+            home_ch, home_en, h_hist, h_espn, match.get("kickOffTime"),
+            implied_win_pct=round(final_h * 100.0, 1), implied_xg=round(exp_home_goals, 2)
+        )
+        away_profile = self._build_team_profile(
+            away_ch, away_en, a_hist, a_espn, match.get("kickOffTime"),
+            implied_win_pct=round(final_a * 100.0, 1), implied_xg=round(exp_away_goals, 2)
+        )
         h2h_list = list(reversed(self.state.h2h.get(tuple(sorted([h_hist, a_hist])), [])[-5:])) if (h_hist and a_hist) else []
 
         reasons = self._generate_cantonese_reasons(
@@ -1670,8 +1954,9 @@ class FootballPredictorEngine:
         return {
             "match": {
                 "id": match["id"], "frontEndId": match["frontEndId"],
-                "kickOffTime": match["kickOffTime"], "status": match["status"],
-                "inplay": match["inplay"], "tournament": match["tournament"],
+                "kickOffTime": match["kickOffTime"], "kickOffTs": match.get("kickOffTs"),
+                "status": match["status"], "inplay": match["inplay"],
+                "tournament": match["tournament"],
                 "homeTeam": match["homeTeam"], "awayTeam": match["awayTeam"],
                 "runningResult": match.get("runningResult"),
             },
@@ -1715,11 +2000,16 @@ class FootballPredictorEngine:
         }
 
     # -----------------------------------------------------------------------
-    # Smart Parlay Optimizer
+    # Smart Parlay Optimizer (Strictly Upcoming, Never Started/Ended!)
     # -----------------------------------------------------------------------
 
-    def build_parlays(self, matches: List[Dict[str, Any]]) -> Dict[str, Any]:
-        upcoming = [m for m in matches if not m.get("inplay")] or matches
+    def build_parlays(self, matches: List[Dict[str, Any]], now_ts: Optional[float] = None) -> Dict[str, Any]:
+        now = time.time() if now_ts is None else now_ts
+        upcoming = [
+            m for m in matches
+            if not is_match_ended(m.get("status"), m.get("kickOffTime"), now_ts=now)
+            and not is_match_started(m.get("kickOffTime"), m.get("status"), bool(m.get("inplay")), now_ts=now)
+        ]
         analyzed_legs: List[Dict[str, Any]] = []
 
         for m in upcoming:
@@ -1747,7 +2037,8 @@ class FootballPredictorEngine:
 
                 analyzed_legs.append({
                     "match_id": m["id"], "frontEndId": m["frontEndId"],
-                    "kickOffTime": m["kickOffTime"], "tournament": m["tournament"],
+                    "kickOffTime": m["kickOffTime"], "kickOffTs": m.get("kickOffTs"),
+                    "status": m.get("status"), "tournament": m["tournament"],
                     "homeTeam": m["homeTeam"], "awayTeam": m["awayTeam"],
                     "data_badge": an["data_coverage"]["badge"],
                     "consensus_label": an["consensus"]["label"],
@@ -1768,7 +2059,9 @@ class FootballPredictorEngine:
                 comb_prob *= (pick["prob"] / 100.0)
                 formatted_legs.append({
                     "match_id": item["match_id"], "frontEndId": item["frontEndId"],
-                    "kickOffTime": item["kickOffTime"], "tournament": item["tournament"]["name_ch"],
+                    "kickOffTime": item["kickOffTime"], "kickOffTs": item.get("kickOffTs"),
+                    "status": item.get("status"),
+                    "tournament": item["tournament"]["name_ch"],
                     "match_title": f"{item['homeTeam']['name_ch']} vs {item['awayTeam']['name_ch']}",
                     "market_ch": pick["market_ch"], "selection": pick["selection"],
                     "odds": pick["odds"], "prob": pick["prob"], "ev": pick["ev"],
@@ -1784,7 +2077,7 @@ class FootballPredictorEngine:
 
         tickets: List[Dict[str, Any]] = []
         safe_ranked = sorted([x for x in analyzed_legs if x["safe_leg"]], key=lambda x: x["safe_leg"]["prob"] * 1.1 + x["safe_leg"]["ev"] * 1.4 + x["cov_w"], reverse=True)
-        t1 = _make_ticket("safe_2x1", "穩陣精選 2 串 1", "嚴選兩場 5 模型高度一致、勝率最高嘅主流穩膽，追求穩定命中。", "最高勝率", [(x, x["safe_leg"]) for x in safe_ranked[:2]])
+        t1 = _make_ticket("safe_2x1", "穩陣精選 2 串 1", "嚴選兩場 6 模型高度一致、勝率最高嘅主流穩膽，追求穩定命中。", "最高勝率", [(x, x["safe_leg"]) for x in safe_ranked[:2]])
         if t1:
             tickets.append(t1)
 
@@ -1824,13 +2117,20 @@ class FootballPredictorEngine:
         return {"pct": score, "stars": 2, "label": "小注怡情"}
 
     def _build_team_profile(
-        self, name_ch: str, name_en: str, hist_key: Optional[str], espn: Optional[Dict[str, Any]], kickoff_iso: Optional[str] = None
+        self,
+        name_ch: str,
+        name_en: str,
+        hist_key: Optional[str],
+        espn: Optional[Dict[str, Any]],
+        kickoff_iso: Optional[str] = None,
+        implied_win_pct: Optional[float] = None,
+        implied_xg: Optional[float] = None,
     ) -> Dict[str, Any]:
         rest_d = None
-        if hist_key and kickoff_iso:
+        mdt = _parse_iso_date(kickoff_iso or "")
+        if hist_key and mdt:
             prev = self.state.last_match_date.get(hist_key)
-            mdt = _parse_iso_date(kickoff_iso)
-            if prev and mdt:
+            if prev:
                 diff = (mdt - prev).days
                 if 1 <= diff <= 30:
                     rest_d = diff
@@ -1849,8 +2149,11 @@ class FootballPredictorEngine:
             "rest_days": rest_d,
             "avg_corners_for": round(0.5 * (self.state.corn_for_home[hist_key] + self.state.corn_for_away[hist_key]), 1)
             if (hist_key and self.state.corner_matches[hist_key] >= 3) else None,
+            "implied_win_pct": implied_win_pct,
+            "implied_xg": implied_xg,
             "recent_form": [], "recent_5_gf": None, "recent_5_ga": None,
         }
+
         if hist_key and self.state.recent[hist_key]:
             rec = list(self.state.recent[hist_key])[-5:]
             profile["recent_form"] = [
@@ -1864,6 +2167,23 @@ class FootballPredictorEngine:
                 profile["ga_pg"] = profile["recent_5_ga"]
             if profile["ppg"] is None:
                 profile["ppg"] = round(sum(x["pts"] for x in rec) / len(rec), 2)
+        elif espn and espn.get("team_id") and espn.get("espn_slug"):
+            # Fallback to ESPN recent 5 completed matches (fills AD1, AD1W, TL1, ACL, KSA, etc.!)
+            ckey = f"{espn['espn_slug']}:{espn['team_id']}"
+            espn_rec = self.hub.espn_team_forms.get(ckey) or []
+            if espn_rec:
+                profile["recent_form"] = [
+                    {"res": x["res"], "score": x["score"], "opponent": x["opponent"], "venue": x["venue"], "date": x["date"]}
+                    for x in espn_rec[-5:]
+                ]
+                profile["recent_5_gf"] = round(sum(x["gf"] for x in espn_rec[-5:]) / len(espn_rec[-5:]), 2)
+                profile["recent_5_ga"] = round(sum(x["ga"] for x in espn_rec[-5:]) / len(espn_rec[-5:]), 2)
+                if rest_d is None and mdt:
+                    last_dt = _parse_iso_date(espn_rec[-1]["date"])
+                    if last_dt:
+                        diff = (mdt - last_dt).days
+                        if 1 <= diff <= 30:
+                            profile["rest_days"] = diff
         return profile
 
     def _generate_cantonese_reasons(
@@ -1878,7 +2198,7 @@ class FootballPredictorEngine:
         if best_pick:
             ev = best_pick["ev"]
             if ev >= 3.0:
-                reasons.append(f"「{best_pick['selection']}」5 模型深度集成勝率達 {best_pick['prob']}%，現時 {best_pick['odds']} 倍屬正值搏率（+{ev}% EV），而且「{consensus['label']}」。")
+                reasons.append(f"「{best_pick['selection']}」6 模型深度集成勝率達 {best_pick['prob']}%，現時 {best_pick['odds']} 倍屬正值搏率（+{ev}% EV），而且「{consensus['label']}」。")
             elif ev >= -2.5:
                 reasons.append(f"「{best_pick['selection']}」命中率達 {best_pick['prob']}%，對比 {best_pick['odds']} 倍水位合理穩定（{consensus['label']}）。")
             else:

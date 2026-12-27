@@ -2,6 +2,12 @@ const IS_LOCAL_API =
   window.location.hostname === "127.0.0.1" ||
   window.location.hostname === "localhost";
 
+const MAX_LIVE_MS = 120 * 60 * 1000; // Hide matches kicked off > 120 mins ago
+const ENDED_STATUS_TOKENS = [
+  "CLOSE", "COMPLET", "RESULT", "FINAL", "END", "SETTL",
+  "CANCEL", "POSTPON", "ABANDON", "VOID", "PAYOUT",
+];
+
 const state = {
   matches: [],
   leagues: [],
@@ -11,6 +17,9 @@ const state = {
   activeView: "top_picks", // "matches" | "top_picks" | "parlays" | "match"
   topPicks: [],
   staticSnapshot: null,
+  lastLoadedMs: 0,
+  snapshotFetchedAt: 0,
+  modelInfo: {},
 };
 
 const els = {
@@ -25,6 +34,44 @@ const els = {
   btnParlays: document.getElementById("btnParlays"),
   mobileNav: document.getElementById("mobileNav"),
 };
+
+function getKickOffMs(obj) {
+  if (!obj) return null;
+  if (typeof obj.kickOffTs === "number" && Number.isFinite(obj.kickOffTs)) {
+    return obj.kickOffTs * 1000;
+  }
+  if (obj.kickOffTime) {
+    const ms = Date.parse(obj.kickOffTime);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
+function isEndedNow(obj, nowMs = Date.now()) {
+  if (!obj) return true;
+  const st = String(obj.status || "").toUpperCase();
+  if (st && ENDED_STATUS_TOKENS.some((tok) => st.includes(tok))) {
+    return true;
+  }
+  const koMs = getKickOffMs(obj);
+  if (koMs !== null && nowMs - koMs > MAX_LIVE_MS) {
+    return true;
+  }
+  return false;
+}
+
+function isStartedNow(obj, nowMs = Date.now()) {
+  if (!obj) return true;
+  if (isEndedNow(obj, nowMs)) return true;
+  if (obj.inplay) return true;
+  const koMs = getKickOffMs(obj);
+  return koMs !== null && nowMs >= koMs;
+}
+
+function getActiveMatches() {
+  const nowMs = Date.now();
+  return state.matches.filter((m) => !isEndedNow(m, nowMs));
+}
 
 function setMobilePane(pane) {
   document.body.setAttribute("data-mobile-pane", pane);
@@ -87,6 +134,19 @@ function esc(str) {
     .replace(/"/g, "&quot;");
 }
 
+function updateStatusBanner() {
+  const activeCount = getActiveMatches().length;
+  const mInfo = state.modelInfo || {};
+  const histCount = mInfo.total_historical_matches || 0;
+  const ensCount = mInfo.ensemble_models || 6;
+  const hcAcc = mInfo.high_consensus_accuracy_1x2 ? ` · 高共識驗證 ${mInfo.high_consensus_accuracy_1x2}%` : "";
+  const updTime = fmtHktTime(state.snapshotFetchedAt);
+  const modeTag = IS_LOCAL_API ? "即時連線" : "雲端自動同步";
+  const staleMin = state.snapshotFetchedAt ? Math.floor((Date.now() - state.snapshotFetchedAt * 1000) / 60000) : 0;
+  const staleNote = !IS_LOCAL_API && staleMin >= 45 ? ` · 提示：數據已過 ${staleMin} 分鐘，已自動隱藏完場賽事` : "";
+  els.statusLine.textContent = `7 玩法${modeTag} · ${activeCount} 場進行中/未開波 · ${ensCount} 模型深度訓練 ${histCount.toLocaleString()} 場${hcAcc}（更新：${updTime}${staleNote}）`;
+}
+
 async function fetchStaticSnapshot() {
   const res = await fetch(`./data/snapshot.json?t=${Date.now()}`, { cache: "no-store" });
   if (!res.ok) throw new Error("無法讀取雲端最新數據快照");
@@ -107,16 +167,11 @@ async function fetchMatches(refresh = false) {
     }
 
     state.matches = data.matches || [];
-    state.leagues = data.leagues || [];
+    state.modelInfo = data.model || {};
+    state.snapshotFetchedAt = data.fetched_at || 0;
+    state.lastLoadedMs = Date.now();
 
-    const mInfo = data.model || {};
-    const histCount = mInfo.total_historical_matches || 0;
-    const ensCount = mInfo.ensemble_models || 5;
-    const hcAcc = mInfo.high_consensus_accuracy_1x2 ? ` · 高共識驗證 ${mInfo.high_consensus_accuracy_1x2}%` : "";
-    const updTime = fmtHktTime(data.fetched_at);
-    const modeTag = IS_LOCAL_API ? "即時連線" : "雲端自動同步";
-    els.statusLine.textContent = `7 玩法${modeTag} · ${data.total} 場 · ${ensCount} 模型深度訓練 ${histCount.toLocaleString()} 場${hcAcc}（${updTime}）`;
-
+    updateStatusBanner();
     renderLeaguePills();
     renderMatchList();
   } catch (err) {
@@ -129,9 +184,28 @@ async function fetchMatches(refresh = false) {
 }
 
 function renderLeaguePills() {
+  const active = getActiveMatches();
+  const counts = new Map();
+  for (const m of active) {
+    const t = m.tournament || {};
+    const code = t.code || t.name_ch || "OTHER";
+    if (!counts.has(code)) {
+      counts.set(code, { code, name_ch: t.name_ch || code, count: 0 });
+    }
+    counts.get(code).count += 1;
+  }
+  const leaguesSorted = Array.from(counts.values()).sort(
+    (a, b) => b.count - a.count || a.name_ch.localeCompare(b.name_ch, "zh-HK")
+  );
+  state.leagues = leaguesSorted;
+
+  if (state.selectedLeague !== "ALL" && !counts.has(state.selectedLeague)) {
+    state.selectedLeague = "ALL";
+  }
+
   const pills = [
-    `<button class="pill ${state.selectedLeague === "ALL" ? "active" : ""}" data-league="ALL">全部 (${state.matches.length})</button>`,
-    ...state.leagues.map(
+    `<button class="pill ${state.selectedLeague === "ALL" ? "active" : ""}" data-league="ALL">全部 (${active.length})</button>`,
+    ...leaguesSorted.map(
       (lg) =>
         `<button class="pill ${state.selectedLeague === lg.code ? "active" : ""}" data-league="${esc(lg.code)}">${esc(lg.name_ch)} (${lg.count})</button>`
     ),
@@ -147,8 +221,9 @@ function renderLeaguePills() {
 }
 
 function getFilteredMatches() {
+  const active = getActiveMatches();
   const q = state.searchQuery.trim().toLowerCase();
-  return state.matches.filter((m) => {
+  return active.filter((m) => {
     if (state.selectedLeague !== "ALL") {
       if (m.tournament.code !== state.selectedLeague && m.tournament.name_ch !== state.selectedLeague) {
         return false;
@@ -163,11 +238,13 @@ function getFilteredMatches() {
 }
 
 function renderMatchList() {
+  const active = getActiveMatches();
   const list = getFilteredMatches();
-  els.matchCountText.textContent = `顯示 ${list.length} / ${state.matches.length} 場賽事`;
+  const nowMs = Date.now();
+  els.matchCountText.textContent = `顯示 ${list.length} / ${active.length} 場未完場賽事`;
 
   if (!list.length) {
-    els.matchList.innerHTML = `<div class="loading-box">搵唔到符合條件嘅賽事</div>`;
+    els.matchList.innerHTML = `<div class="loading-box">暫無未完場或符合條件嘅賽事，請稍後按右上角重新載入</div>`;
     return;
   }
 
@@ -175,7 +252,8 @@ function renderMatchList() {
     .map((m) => {
       const had = m.odds?.HAD;
       const isSelected = m.id === state.selectedMatchId;
-      const liveTag = m.inplay ? `<span class="live-tag">即場</span>` : "";
+      const isLive = isStartedNow(m, nowMs);
+      const liveTag = isLive ? `<span class="live-tag">進行中</span>` : "";
       const oddsHtml = had
         ? `
           <div class="mc-odds">
@@ -214,7 +292,7 @@ async function showTopPicks() {
   state.selectedMatchId = null;
   setMobilePane("top_picks");
   renderMatchList();
-  els.contentPane.innerHTML = `<div class="loading-box">正在以 5 模型深度集成 ML 掃描全部球賽...</div>`;
+  els.contentPane.innerHTML = `<div class="loading-box">正在以 6 模型深度集成 ML v4 掃描全部未開波球賽...</div>`;
   try {
     let data;
     if (IS_LOCAL_API) {
@@ -224,23 +302,31 @@ async function showTopPicks() {
       if (!state.staticSnapshot) await fetchStaticSnapshot();
       data = state.staticSnapshot.top_picks || { picks: [], total_scanned: 0 };
     }
-    state.topPicks = data.picks || [];
 
-    if (!state.topPicks.length) {
-      els.contentPane.innerHTML = `<div class="loading-box">暫時未有足夠開盤賽事，請直接揀一場球賽分析。</div>`;
+    // Real-time client filter: strictly exclude already started or ended matches
+    const nowMs = Date.now();
+    const freshPicks = (data.picks || [])
+      .filter((p) => !isStartedNow(p, nowMs))
+      .slice(0, 8);
+    state.topPicks = freshPicks;
+
+    const upcomingCount = getActiveMatches().filter((m) => !isStartedNow(m, nowMs)).length;
+
+    if (!freshPicks.length) {
+      els.contentPane.innerHTML = `<div class="loading-box">目前未開波嘅精選場次已過開波時間，請按右上角「重新載入」拉取最新賽程，或者直接撳「揀球賽」睇進行中賽事。</div>`;
       return;
     }
 
     els.contentPane.innerHTML = `
       <div class="section-heading">
         <div>
-          <h2>今日精選高信心重心（共掃描 ${data.total_scanned} 場）</h2>
-          <p>由 6 季大數據訓練嘅 5 模型深度集成交叉驗證，優先揀出模型高度一致、正值搏率（+EV）嘅場次。撳任何一張卡睇完整 7 玩法拆解。</p>
+          <h2>今日精選高信心重心（現存 ${upcomingCount} 場未開波）</h2>
+          <p>由 6 季超過 51,000 場大數據訓練嘅 6 模型深度集成交叉驗證，嚴格過濾已開波／已完場賽事，優先揀出模型高度一致、正值搏率（+EV）嘅未開波場次。</p>
         </div>
         <button class="btn btn-emerald desktop-only" id="inlineParlayBtn" type="button">睇智能過關組合 →</button>
       </div>
       <div class="top-picks-grid">
-        ${state.topPicks
+        ${freshPicks
           .map(
             (p) => `
           <div class="tp-card" data-id="${esc(p.match_id)}">
@@ -285,7 +371,7 @@ async function showParlays() {
   state.selectedMatchId = null;
   setMobilePane("parlays");
   renderMatchList();
-  els.contentPane.innerHTML = `<div class="loading-box">正在以 5 模型共識引擎篩選最穩陣嘅過關組合（2串1 / 3串1 / 4串1）...</div>`;
+  els.contentPane.innerHTML = `<div class="loading-box">正在以 6 模型共識引擎篩選未開波嘅最穩陣過關組合...</div>`;
 
   try {
     let data;
@@ -296,18 +382,23 @@ async function showParlays() {
       if (!state.staticSnapshot) await fetchStaticSnapshot();
       data = state.staticSnapshot.parlays || { parlays: [], total_scanned: 0, stable_matches_found: 0 };
     }
-    const parlays = data.parlays || [];
+
+    // Real-time client filter: only keep parlays where EVERY leg is still upcoming (not started/ended)
+    const nowMs = Date.now();
+    const parlays = (data.parlays || []).filter(
+      (t) => Array.isArray(t.legs) && t.legs.length >= 2 && t.legs.every((lg) => !isStartedNow(lg, nowMs))
+    );
 
     if (!parlays.length) {
-      els.contentPane.innerHTML = `<div class="loading-box">目前未開波嘅高共識賽事不足以組成過關，建議直接揀單場分析。</div>`;
+      els.contentPane.innerHTML = `<div class="loading-box">現時未開波嘅高共識過關組合已過開波時間，請按右上角「重新載入」更新最新賽程，或直接揀單場分析。</div>`;
       return;
     }
 
     els.contentPane.innerHTML = `
       <div class="section-heading">
         <div>
-          <h2>智能過關組合提議（已過濾分歧場）</h2>
-          <p>從 ${data.total_scanned} 場未開波賽事中，嚴格篩選出 ${data.stable_matches_found} 場模型意見一致嘅比賽，每場只取最穩一關避免關聯風險。撳任何一關即睇該場詳細分析。</p>
+          <h2>智能過關組合提議（嚴格過濾已開波與分歧場）</h2>
+          <p>從未開波賽事中篩選出 6 模型意見一致嘅場次，每場只取最穩一關避免關聯風險。撳任何一關即睇該場詳細分析。</p>
         </div>
       </div>
       <div class="parlay-list">
@@ -385,13 +476,13 @@ async function selectMatch(matchId) {
   state.selectedMatchId = matchId;
   setMobilePane("match");
   renderMatchList();
-  els.contentPane.innerHTML = `<div class="loading-box">正在以 5 模型深度集成分析球賽數據、7 大玩法同各盤口值搏率...</div>`;
+  els.contentPane.innerHTML = `<div class="loading-box">正在以 6 模型深度集成分析球賽數據、7 大玩法同各盤口值搏率...</div>`;
 
   try {
     let data;
     if (IS_LOCAL_API) {
       const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/analyze`);
-      if (!res.ok) throw new Error("無法分析呢場賽事");
+      if (!res.ok) throw new Error("無法分析呢場賽事（可能已完場）");
       data = await res.json();
     } else {
       if (!state.staticSnapshot) await fetchStaticSnapshot();
@@ -410,6 +501,7 @@ function renderMatchAnalysis(d) {
   const p = d.probabilities;
   const bp = s.best_pick;
   const cons = d.consensus || {};
+  const isLiveNow = isStartedNow(m);
 
   const buildRows = (opts, bestObj, showMain = false) =>
     (opts || [])
@@ -503,6 +595,7 @@ function renderMatchAnalysis(d) {
     .join("");
 
   const renderTeamBox = (t, sideLabel) => {
+    const hasPublicStats = Boolean(t.rank || t.record || (t.recent_form && t.recent_form.length));
     const formHtml = (t.recent_form || []).length
       ? t.recent_form
           .map((f) => {
@@ -510,17 +603,29 @@ function renderMatchAnalysis(d) {
             return `<span class="f-badge f-${f.res}" title="${esc(f.date)} vs ${esc(f.opponent)} (${esc(f.score)})">${ch}</span>`;
           })
           .join("")
-      : `<span style="font-size:12px;color:var(--text-dim)">暫無近 5 場詳細紀錄</span>`;
+      : `<span style="font-size:12px;color:var(--text-dim)">此聯賽暫無公開近 5 場紀錄，已以盤口隱含實力推算</span>`;
+
+    if (!hasPublicStats) {
+      return `
+        <div class="team-box">
+          <h4>${sideLabel}：${esc(t.name_ch)} <span style="font-size:12px;font-weight:400;color:var(--text-muted)">${esc(t.name_en)}</span></h4>
+          <div class="stat-row"><span>數據來源</span><strong style="color:var(--blue)">盤口隱含實力推算</strong></div>
+          <div class="stat-row"><span>模型推算勝率</span><strong style="color:#34d399">${t.implied_win_pct ?? "-"}%</strong></div>
+          <div class="stat-row"><span>預期今場入球</span><strong>${t.implied_xg ?? "-"} 球</strong></div>
+          <div style="margin-top:8px;font-size:11.5px;color:var(--text-muted)">提示：冷門聯賽未收錄公開積分榜，建議以小注參考。</div>
+        </div>
+      `;
+    }
 
     return `
       <div class="team-box">
         <h4>${sideLabel}：${esc(t.name_ch)} <span style="font-size:12px;font-weight:400;color:var(--text-muted)">${esc(t.name_en)}</span></h4>
-        <div class="stat-row"><span>聯賽排名</span><strong>${t.rank ? `第 ${t.rank} 位 / ${t.total_teams}` : "未收錄"}</strong></div>
-        <div class="stat-row"><span>今季戰績 / 積分</span><strong>${t.record ? `${t.record} (${t.points}分)` : "未收錄"}</strong></div>
-        <div class="stat-row"><span>場均入球 / 失球</span><strong>${t.gf_pg !== null ? `${t.gf_pg} 入 / ${t.ga_pg} 失` : "未收錄"}</strong></div>
+        <div class="stat-row"><span>聯賽排名</span><strong>${t.rank ? `第 ${t.rank} 位 / ${t.total_teams}` : "盤口推算"}</strong></div>
+        <div class="stat-row"><span>今季戰績 / 積分</span><strong>${t.record ? `${t.record} (${t.points}分)` : "盤口推算"}</strong></div>
+        <div class="stat-row"><span>場均入球 / 失球</span><strong>${t.gf_pg !== null ? `${t.gf_pg} 入 / ${t.ga_pg} 失` : `預期入 ${t.implied_xg ?? "-"} 球`}</strong></div>
         <div class="stat-row"><span>備戰休息日數</span><strong>${t.rest_days ? `${t.rest_days} 日` : "未收錄"}</strong></div>
-        <div class="stat-row"><span>場均開出角球</span><strong>${t.avg_corners_for !== null && t.avg_corners_for !== undefined ? `${t.avg_corners_for} 個` : "未收錄"}</strong></div>
-        <div class="stat-row"><span>實力評分 (Elo)</span><strong>${t.elo ? t.elo : "未收錄"}</strong></div>
+        ${t.avg_corners_for !== null && t.avg_corners_for !== undefined ? `<div class="stat-row"><span>場均開出角球</span><strong>${t.avg_corners_for} 個</strong></div>` : ""}
+        ${t.elo ? `<div class="stat-row"><span>實力評分 (Elo)</span><strong>${t.elo}</strong></div>` : `<div class="stat-row"><span>模型推算勝率</span><strong style="color:#34d399">${t.implied_win_pct ?? "-"}%</strong></div>`}
         <div style="margin-top:8px;font-size:11.5px;color:var(--text-muted)">近 5 場走勢（左舊右新）：</div>
         <div class="form-badges">${formHtml}</div>
       </div>
@@ -554,7 +659,7 @@ function renderMatchAnalysis(d) {
           <span class="badge badge-gold">${esc(m.frontEndId)}</span>
           <span class="badge badge-neutral">${esc(m.tournament.name_ch)}</span>
           <span class="badge badge-neutral">開波：${fmtKickOff(m.kickOffTime)}</span>
-          ${m.inplay ? `<span class="live-tag">即場進行中</span>` : ""}
+          ${isLiveNow ? `<span class="live-tag">進行中</span>` : ""}
         </div>
         <h2 class="match-title-big">${esc(m.homeTeam.name_ch)} <span style="color:var(--text-dim);font-weight:400">vs</span> ${esc(m.awayTeam.name_ch)}</h2>
         <div class="match-sub-en">${esc(m.homeTeam.name_en)} vs ${esc(m.awayTeam.name_en)}</div>
@@ -569,7 +674,7 @@ function renderMatchAnalysis(d) {
     <div class="hero-pick-card">
       <div class="hero-pick-top">
         <div>
-          <div class="hero-tag">AI 5 模型深度集成首選 · ${bp ? esc(bp.market_ch) : "綜合分析"}</div>
+          <div class="hero-tag">AI 6 模型深度集成首選 · ${bp ? esc(bp.market_ch) : "綜合分析"}</div>
           <div class="hero-main-selection">${bp ? esc(bp.selection) : "暫無合適盤口"}</div>
           <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <span class="badge badge-gold">${starsHtml(s.confidence_stars)} ${esc(s.confidence_label)} (${s.confidence_pct}%)</span>
@@ -634,7 +739,7 @@ function renderMatchAnalysis(d) {
         <div class="kpi-item"><div class="kpi-label">預期總入球</div><div class="kpi-val">${p.expected_total_goals} 球</div></div>
         <div class="kpi-item"><div class="kpi-label">預期總角球</div><div class="kpi-val" style="color:var(--gold)">${p.expected_corners} 個</div></div>
         <div class="kpi-item"><div class="kpi-label">入球大 2.5 機會</div><div class="kpi-val" style="color:var(--green)">${p.over_25}%</div></div>
-        <div class="kpi-item"><div class="kpi-label">兩隊都有入球</div><div class="kpi-val" style="color:var(--blue)">${p.btts_yes}%</div></div>
+        <div class="kpi-item"><div class="kpi-label">兩隊都有入球 (ML)</div><div class="kpi-val" style="color:var(--blue)">${p.btts_yes}%</div></div>
         <div class="kpi-item"><div class="kpi-label">半場主/和/客</div><div class="kpi-val" style="font-size:13.5px">${p.ht_home}% / ${p.ht_draw}% / ${p.ht_away}%</div></div>
       </div>
     </div>
@@ -756,6 +861,23 @@ if (els.mobileNav) {
     });
   });
 }
+
+// Auto-refresh when returning to the tab after > 5 minutes
+document.addEventListener("visibilitychange", async () => {
+  if (!document.hidden && Date.now() - state.lastLoadedMs > 5 * 60 * 1000) {
+    await fetchMatches(false);
+    if (state.activeView === "top_picks") await showTopPicks();
+    else if (state.activeView === "parlays") await showParlays();
+  }
+});
+
+// Auto-hide newly ended matches every 60 seconds even if page stays open
+setInterval(() => {
+  if (!state.matches.length) return;
+  updateStatusBanner();
+  renderLeaguePills();
+  renderMatchList();
+}, 60 * 1000);
 
 // Boot
 (async function init() {

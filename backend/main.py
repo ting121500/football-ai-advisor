@@ -1,12 +1,14 @@
 """
-FastAPI Backend for HKJC Football Advisor
-Serves live HKJC fixtures (7 markets), 4-Model ML analysis, top picks, smart parlays, and static web frontend.
+FastAPI Backend for 適可而止，時刻自律 (Football AI Advisor v4)
+Serves live HKJC fixtures (7 markets, ended matches filtered out), 6-Model v4 ML analysis,
+top picks, smart parlays, and static web frontend.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -16,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .data_fetcher import data_hub
+from .data_fetcher import data_hub, is_match_ended, is_match_started
 from .predictor import FootballPredictorEngine
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -33,8 +35,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Football AI Advisor",
-    version="2.0.0",
+    title="適可而止，時刻自律",
+    version="4.0.0",
     lifespan=lifespan,
 )
 
@@ -59,7 +61,7 @@ async def health() -> Dict[str, Any]:
     res = await data_hub.get_hkjc_matches(force=False)
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "4.0.0",
         "hkjc_source": res["source"],
         "hkjc_matches": len(res["matches"]),
         "hkjc_error": res["error"],
@@ -75,7 +77,9 @@ async def list_matches(
 ) -> Dict[str, Any]:
     await data_hub.ensure_initialized()
     res = await data_hub.get_hkjc_matches(force=refresh)
-    all_matches = res["matches"]
+    all_matches = data_hub.filter_active_matches(res["matches"])
+    if refresh and all_matches:
+        await data_hub.hydrate_espn_forms_for_matches(all_matches)
 
     league_counts: Dict[str, Dict[str, Any]] = {}
     for m in all_matches:
@@ -130,22 +134,28 @@ async def list_matches(
 async def analyze_match(match_id: str) -> Dict[str, Any]:
     await data_hub.ensure_initialized()
     res = await data_hub.get_hkjc_matches(force=False)
+    active = data_hub.filter_active_matches(res["matches"])
     target = next(
-        (m for m in res["matches"] if m["id"] == match_id or m["frontEndId"] == match_id),
+        (m for m in active if m["id"] == match_id or m["frontEndId"] == match_id),
         None,
     )
     if not target:
-        raise HTTPException(status_code=404, detail="搵唔到呢場馬會賽事，請先更新賽事清單。")
+        raise HTTPException(status_code=404, detail="呢場賽事已經完場或搵唔到，請先更新賽事清單。")
 
     return await asyncio.to_thread(predictor.analyze_match, target)
 
 
 @app.get("/api/top-picks")
 async def top_picks(limit: int = Query(8, ge=1, le=20)) -> Dict[str, Any]:
-    """Scan all active upcoming HKJC matches and surface highest-confidence, high-consensus picks."""
+    """Scan strictly upcoming (not started, not ended) matches for highest-confidence picks."""
     await data_hub.ensure_initialized()
     res = await data_hub.get_hkjc_matches(force=False)
-    matches = [m for m in res["matches"] if not m.get("inplay")] or res["matches"]
+    now = time.time()
+    matches = [
+        m for m in data_hub.filter_active_matches(res["matches"], now_ts=now)
+        if not is_match_ended(m.get("status"), m.get("kickOffTime"), now_ts=now)
+        and not is_match_started(m.get("kickOffTime"), m.get("status"), bool(m.get("inplay")), now_ts=now)
+    ]
 
     def _compute_all() -> List[Dict[str, Any]]:
         scored = []
@@ -170,6 +180,8 @@ async def top_picks(limit: int = Query(8, ge=1, le=20)) -> Dict[str, Any]:
                     "match_id": m["id"],
                     "frontEndId": m["frontEndId"],
                     "kickOffTime": m["kickOffTime"],
+                    "kickOffTs": m.get("kickOffTs"),
+                    "status": m.get("status"),
                     "tournament": m["tournament"],
                     "homeTeam": m["homeTeam"],
                     "awayTeam": m["awayTeam"],
@@ -196,10 +208,11 @@ async def top_picks(limit: int = Query(8, ge=1, le=20)) -> Dict[str, Any]:
 
 @app.get("/api/parlays")
 async def get_parlays() -> Dict[str, Any]:
-    """Generate smart multi-leg parlay suggestions across independent upcoming HKJC matches."""
+    """Generate smart multi-leg parlay suggestions across independent upcoming matches."""
     await data_hub.ensure_initialized()
     res = await data_hub.get_hkjc_matches(force=False)
-    return await asyncio.to_thread(predictor.build_parlays, res["matches"])
+    active = data_hub.filter_active_matches(res["matches"])
+    return await asyncio.to_thread(predictor.build_parlays, active)
 
 
 if __name__ == "__main__":

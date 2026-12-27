@@ -1,13 +1,11 @@
 """
-Data Fetcher v3 for Football AI Advisor
-- Live HKJC Football Matches & Odds via HKJC GraphQL API (2 parallel batches, 7 markets):
-    Batch 1: HAD (主客和), HDC (讓球), HIL (入球大細), CRS (波膽)
-    Batch 2: CHL (角球大細), HFT (半全場), FHA (半場主客和)
-- Deep Historical Dataset from football-data.co.uk (~30,000+ completed matches):
-    - 19 European leagues across 6 full seasons (2122 -> 2627)
-    - 9 global extra leagues (JPN, USA, BRA, DNK, AUT, SWZ, SWE, NOR, POL)
-    - Includes FT/HT scores, corners, shots, xG, 1X2 odds & Over/Under 2.5 odds
-- Live league standings from ESPN Public Soccer API (18 leagues)
+Data Fetcher v4 for Football AI Advisor (適可而止，時刻自律)
+- Live HKJC Football Matches & Odds via HKJC GraphQL API (2 parallel batches, 7 markets)
+  with strict ended/cancelled/postponed/overdue match filtering
+- Deep Historical Dataset from football-data.co.uk (~51,900+ completed matches across 6 seasons & 28 leagues)
+- Live league standings from ESPN Public Soccer API (24 domestic/cup/women's leagues)
+- ESPN team recent 5-match form fallback for leagues outside football-data.co.uk (AD1, AD1W, TL1, ACL, KSA, etc.)
+- League-scoped team name resolution to prevent cross-league false matches (e.g. Port FC vs FC Porto)
 """
 
 from __future__ import annotations
@@ -19,9 +17,10 @@ import io
 import json
 import re
 import time
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -40,6 +39,19 @@ HKJC_HEADERS = {
     "Origin": "https://bet.hkjc.com",
     "Referer": "https://bet.hkjc.com/",
 }
+
+# Match statuses that indicate a match has finished, been cancelled, or is no longer active
+ENDED_MATCH_STATUSES = {
+    "CLOSED", "COMPLETED", "COMPLETE", "RESULT", "RESULTS",
+    "FINAL", "FINALIZED", "ENDED", "END", "FT", "AET", "PEN",
+    "SETTLED", "PAYOUT", "ABANDONED", "CANCELLED", "CANCELED",
+    "POSTPONED", "VOID", "SUSPENDED_FINAL", "MATCH_ENDED",
+}
+
+LIVE_MATCH_STATUSES = {"INPLAY", "RUNNING", "LIVE", "HALFTIME", "FIRSTHALF", "SECONDHALF"}
+
+# Max duration after kickoff before a match is automatically considered finished (120 mins)
+MAX_LIVE_MINUTES = 120
 
 HKJC_MATCH_LIST_QUERY = """
 query matchList($startIndex: Int, $endIndex: Int,$startDate: String, $endDate: String, $matchIds: [String], $tournIds: [String], $fbOddsTypes: [FBOddsType]!, $fbOddsTypesM: [FBOddsType]!, $inplayOnly: Boolean, $featuredMatchesOnly: Boolean, $frontEndIds: [String], $earlySettlementOnly: Boolean, $showAllMatch: Boolean) {
@@ -150,7 +162,6 @@ query matchList($startIndex: Int, $endIndex: Int,$startDate: String, $endDate: S
   }
 """
 
-# 19 European leagues x 6 seasons (2122 to 2627)
 FD_LEAGUES = [
     "E0", "E1", "E2", "E3",
     "SC0", "SC1",
@@ -161,10 +172,21 @@ FD_LEAGUES = [
     "B1", "N1", "P1", "T1", "G1",
 ]
 FD_SEASONS = ["2122", "2223", "2324", "2425", "2526", "2627"]
-
-# 9 additional global leagues from football-data.co.uk/new/
 FD_EXTRA_LEAGUES = ["JPN", "USA", "BRA", "DNK", "AUT", "SWZ", "SWE", "NOR", "POL"]
 
+# HKJC tournament code -> football-data.co.uk league code (for league-scoped historical matching)
+HKJC_TO_FD_LEAGUE = {
+    "EPL": "E0", "ED1": "E1", "ED2": "E2", "ED3": "E3",
+    "SPL": "SC0", "SC1": "SC1",
+    "GSL": "D1", "GD2": "D2",
+    "ISA": "I1", "IS2": "I2",
+    "SFL": "SP1", "SD2": "SP2",
+    "FFL": "F1", "FD2": "F2",
+    "BFL": "B1", "DFL": "N1", "PFL": "P1", "TSL": "T1", "GSL1": "G1",
+    "J1": "JPN", "MLS": "USA", "BPL": "BRA",
+}
+
+# Expanded ESPN public standings leagues (men's / domestic & continental)
 ESPN_LEAGUES = {
     "EPL": "eng.1",
     "ED1": "eng.2",
@@ -174,16 +196,26 @@ ESPN_LEAGUES = {
     "BFL": "bel.1",
     "PFL": "por.1",
     "AD1": "aus.1",
+    "TL1": "tha.1",
+    "KSA": "ksa.1",
+    "CSL": "chn.1",
     "SFL": "esp.1",
     "ISA": "ita.1",
     "GSL": "ger.1",
     "FFL": "fra.1",
     "DFL": "ned.1",
     "TSL": "tur.1",
-    "UCL": "uefa.champions",
-    "UEL": "uefa.europa",
     "J1": "jpn.1",
     "MLS": "usa.1",
+    "UCL": "uefa.champions",
+    "UEL": "uefa.europa",
+    "ACL": "afc.champions",
+    "AFCC": "afc.cup",
+}
+
+# Dedicated women's leagues on ESPN (kept isolated from men's standings!)
+ESPN_WOMENS_LEAGUES = {
+    "AD1W": "aus.w.1",
 }
 
 TEAM_ALIASES: Dict[str, str] = {
@@ -192,6 +224,7 @@ TEAM_ALIASES: Dict[str, str] = {
     "man city": "manchester city",
     "sheff utd": "sheffield united",
     "sheff wed": "sheffield wednesday",
+    "sheff wednesday": "sheffield wednesday",
     "nottm forest": "nottingham forest",
     "nott'm forest": "nottingham forest",
     "nottingham": "nottingham forest",
@@ -268,6 +301,35 @@ TEAM_ALIASES: Dict[str, str] = {
     "macarthur fc": "macarthur",
     "wellington phoenix": "wellington phoenix",
     "auckland fc": "auckland",
+    "melbourne city women": "melbourne city",
+    "sydney fc women": "sydney",
+    "adelaide utd women": "adelaide united",
+    "central coast mariners women": "central coast mariners",
+    "western sydney wanderers women": "western sydney wanderers",
+    "canberra utd women": "canberra united",
+    "perth glory women": "perth glory",
+    "brisbane roar women": "brisbane roar",
+    "melbourne victory women": "melbourne victory",
+    "newcastle jets women": "newcastle jets",
+    "wellington phoenix women": "wellington phoenix",
+    "buriram utd": "buriram united",
+    "bangkok utd": "bangkok united",
+    "chiangrai utd": "chiangrai united",
+    "bg pathum utd": "bg pathum united",
+    "ayutthaya utd": "ayutthaya united",
+    "sisaket utd": "sisaket united",
+    "prachuap": "pt prachuap",
+    "port fc": "port",
+    "uthai thani": "uthai thani",
+    "ratchaburi": "ratchaburi",
+    "chonburi": "chonburi",
+    "sukhothai": "sukhothai",
+    "lamphun warriors": "lamphun warriors",
+    "rayong": "rayong",
+    "al nassr": "al nassr",
+    "al hilal": "al hilal",
+    "al wasl": "al wasl",
+    "al wahda": "al wahda",
     "oxford utd": "oxford united",
     "cambridge utd": "cambridge united",
     "rotherham": "rotherham united",
@@ -290,6 +352,7 @@ TEAM_ALIASES: Dict[str, str] = {
     "northampton": "northampton town",
     "shrewsbury": "shrewsbury town",
     "burton": "burton albion",
+    "burton albion": "burton albion",
     "stevenage": "stevenage",
     "wrexham": "wrexham",
     "birmingham": "birmingham city",
@@ -324,6 +387,66 @@ TEAM_ALIASES: Dict[str, str] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Match Time & Lifecycle Status Helpers (Shared Across Fetcher/API/Predictor)
+# ---------------------------------------------------------------------------
+
+def parse_kickoff_ts(iso_str: Optional[str]) -> Optional[float]:
+    """Parse HKJC ISO timestamp (e.g. '2026-12-27T20:30:00.000+08:00') to Unix epoch seconds."""
+    if not iso_str:
+        return None
+    try:
+        s = iso_str.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def is_match_ended(
+    status: Optional[str],
+    kickoff_iso: Optional[str],
+    now_ts: Optional[float] = None,
+    max_live_minutes: int = MAX_LIVE_MINUTES,
+) -> bool:
+    """Return True if a match has finished, been cancelled/postponed, or exceeded max live duration."""
+    st = (status or "").strip().upper()
+    if st in ENDED_MATCH_STATUSES:
+        return True
+    if any(tok in st for tok in ("CLOSE", "COMPLET", "RESULT", "FINAL", "CANCEL", "POSTPON", "ABANDON", "SETTL", "VOID")):
+        return True
+    ko_ts = parse_kickoff_ts(kickoff_iso)
+    if ko_ts is not None:
+        now = time.time() if now_ts is None else now_ts
+        if (now - ko_ts) > (max_live_minutes * 60.0):
+            return True
+    return False
+
+
+def is_match_started(
+    kickoff_iso: Optional[str],
+    status: Optional[str] = None,
+    inplay: bool = False,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """Return True if a match has already kicked off (live or ended)."""
+    if inplay:
+        return True
+    st = (status or "").strip().upper()
+    if st in LIVE_MATCH_STATUSES or st in ENDED_MATCH_STATUSES:
+        return True
+    ko_ts = parse_kickoff_ts(kickoff_iso)
+    if ko_ts is not None:
+        now = time.time() if now_ts is None else now_ts
+        if now >= ko_ts:
+            return True
+    return False
+
+
 def normalize_team_name(name: str) -> str:
     if not name:
         return ""
@@ -343,7 +466,7 @@ def normalize_team_name(name: str) -> str:
     if s in TEAM_ALIASES:
         return TEAM_ALIASES[s]
     s_clean = re.sub(
-        r"\b(fc|afc|sc|cf|ac|fk|sk|sv|vfl|vfb|tsv|rc|cd|ud|sd|ca|as|ss|us|kv|krc|rsc|kaa|kvc|rkc|vvv|pec|nac|nec)\b",
+        r"\b(fc|afc|sc|cf|ac|fk|sk|sv|vfl|vfb|tsv|rc|cd|ud|sd|ca|as|ss|us|kv|krc|rsc|kaa|kvc|rkc|vvv|pec|nac|nec|women|ladies)\b",
         "",
         s,
     )
@@ -357,7 +480,12 @@ def normalize_team_name(name: str) -> str:
     return s_exp or s
 
 
-def best_team_match(query_name: str, candidate_keys: List[str]) -> Optional[str]:
+def best_team_match(
+    query_name: str,
+    candidate_keys: List[str],
+    min_score: float = 0.82,
+) -> Optional[str]:
+    """Find best matching canonical team key with stricter short-name guard (prevents Port -> Porto)."""
     norm = normalize_team_name(query_name)
     if not norm:
         return None
@@ -371,15 +499,20 @@ def best_team_match(query_name: str, candidate_keys: List[str]) -> Optional[str]
         if key == norm:
             return key
         k_tokens = set(key.split())
+        # Prevent single very-short token (like 'port') from falsely matching 'fc porto' / 'portsmouth'
         if q_tokens and k_tokens and (q_tokens.issubset(k_tokens) or k_tokens.issubset(q_tokens)):
-            score = 0.88 + 0.1 * (min(len(norm), len(key)) / max(len(norm), len(key)))
+            shorter = min(len(norm), len(key))
+            if shorter < 5 and len(q_tokens) == 1 and len(k_tokens) == 1:
+                score = SequenceMatcher(None, norm, key).ratio()
+            else:
+                score = 0.88 + 0.1 * (shorter / max(len(norm), len(key)))
         else:
             score = SequenceMatcher(None, norm, key).ratio()
         if score > best_score:
             best_score = score
             best_key = key
 
-    return best_key if best_score >= 0.76 else None
+    return best_key if best_score >= min_score else None
 
 
 def _parse_float(val: Any) -> Optional[float]:
@@ -489,7 +622,7 @@ def _parse_hkjc_pools(fo_pools: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 class FootballDataHub:
-    """Centralized cache and fetcher for HKJC live odds, 6-season historical CSVs, and ESPN standings."""
+    """Centralized cache and fetcher for HKJC live odds, 6-season historical CSVs, and ESPN standings/form."""
 
     def __init__(self) -> None:
         self._hkjc_cache: List[Dict[str, Any]] = []
@@ -499,6 +632,9 @@ class FootballDataHub:
 
         self.historical_matches: List[Dict[str, Any]] = []
         self.espn_standings: Dict[str, Dict[str, Any]] = {}
+        self.espn_standings_by_league: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.espn_womens_standings: Dict[str, Dict[str, Any]] = {}
+        self.espn_team_forms: Dict[str, List[Dict[str, Any]]] = {}  # key: f"{espn_slug}:{team_id}"
         self._initialized: bool = False
         self._lock = asyncio.Lock()
 
@@ -513,6 +649,8 @@ class FootballDataHub:
                 self.load_espn_standings(),
                 self.get_hkjc_matches(force=True),
             )
+            # Hydrate ESPN recent 5-match form for active matches in leagues without football-data history
+            await self.hydrate_espn_forms_for_matches(self._hkjc_cache)
             self._initialized = True
 
     async def _query_hkjc_batch(
@@ -535,11 +673,28 @@ class FootballDataHub:
         body = resp.json()
         return (body.get("data") or {}).get("matches") or []
 
+    def filter_active_matches(self, matches: List[Dict[str, Any]], now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Drop ended/overdue matches and refresh dynamic `inplay` status against current wall-clock time."""
+        now = time.time() if now_ts is None else now_ts
+        active: List[Dict[str, Any]] = []
+        for m in matches:
+            if is_match_ended(m.get("status"), m.get("kickOffTime"), now_ts=now):
+                continue
+            ko_ts = m.get("kickOffTs") or parse_kickoff_ts(m.get("kickOffTime"))
+            is_live = is_match_started(m.get("kickOffTime"), m.get("status"), bool(m.get("inplay")), now_ts=now)
+            if is_live != m.get("inplay") or m.get("kickOffTs") != ko_ts:
+                m = dict(m)
+                m["inplay"] = is_live
+                m["kickOffTs"] = ko_ts
+            active.append(m)
+        return active
+
     async def get_hkjc_matches(self, force: bool = False) -> Dict[str, Any]:
         now = time.time()
         if not force and self._hkjc_cache and (now - self._hkjc_fetched_at) < self._hkjc_ttl:
+            active_cached = self.filter_active_matches(self._hkjc_cache, now_ts=now)
             return {
-                "matches": self._hkjc_cache,
+                "matches": active_cached,
                 "fetched_at": self._hkjc_fetched_at,
                 "source": "HKJC Live GraphQL",
                 "error": self._hkjc_error,
@@ -569,14 +724,22 @@ class FootballDataHub:
                 home = m.get("homeTeam") or {}
                 away = m.get("awayTeam") or {}
                 tourn = m.get("tournament") or {}
+                kickoff_iso = m.get("kickOffTime") or ""
+                status_raw = m.get("status") or ""
+
+                # Layer 1 filter: skip ended / cancelled / postponed / overdue matches immediately
+                if is_match_ended(status_raw, kickoff_iso, now_ts=now):
+                    continue
 
                 merged_pools = list(m.get("foPools") or []) + extra_pools_by_id.get(mid, [])
                 pools = _parse_hkjc_pools(merged_pools)
                 running = m.get("runningResult")
-                status_str = (m.get("status") or "").upper()
+                ko_ts = parse_kickoff_ts(kickoff_iso)
+                status_str = status_raw.upper()
                 is_live_now = (
-                    status_str in {"INPLAY", "RUNNING", "LIVE"}
+                    status_str in LIVE_MATCH_STATUSES
                     or (running is not None and running.get("homeScore") is not None)
+                    or (ko_ts is not None and now >= ko_ts)
                 )
 
                 if not pools["HAD"] and not pools["HDC"] and not pools["HIL"] and not pools["CHL"]:
@@ -586,8 +749,9 @@ class FootballDataHub:
                     "id": mid,
                     "frontEndId": m.get("frontEndId") or "",
                     "matchDate": m.get("matchDate") or "",
-                    "kickOffTime": m.get("kickOffTime") or "",
-                    "status": m.get("status") or "",
+                    "kickOffTime": kickoff_iso,
+                    "kickOffTs": ko_ts,
+                    "status": status_raw,
                     "inplay": is_live_now,
                     "homeTeam": {
                         "id": str(home.get("id", "")),
@@ -620,15 +784,15 @@ class FootballDataHub:
             }
         except Exception as exc:
             self._hkjc_error = str(exc)
+            active_cached = self.filter_active_matches(self._hkjc_cache, now_ts=now)
             return {
-                "matches": self._hkjc_cache,
+                "matches": active_cached,
                 "fetched_at": self._hkjc_fetched_at,
-                "source": "HKJC Cache (Fallback)" if self._hkjc_cache else "Error",
+                "source": "HKJC Cache (Fallback)" if active_cached else "Error",
                 "error": str(exc),
             }
 
     async def load_historical_data(self, max_age_hours: float = 24.0) -> int:
-        """Download and cache 6 seasons across 19 European + 9 global leagues (~30,000+ matches)."""
         cache_file = CACHE_DIR / "fd_historical_v3.json.gz"
         if cache_file.exists():
             age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
@@ -704,7 +868,6 @@ class FootballDataHub:
                     else:
                         iso_date = date_str
 
-                    # For extra global leagues, keep recent 5 years (2021-07-01 onwards)
                     if extra and iso_date < "2021-07-01":
                         continue
 
@@ -779,29 +942,41 @@ class FootballDataHub:
                 return []
 
     async def load_espn_standings(self, max_age_hours: float = 6.0) -> int:
-        cache_file = CACHE_DIR / "espn_standings.json"
+        cache_file = CACHE_DIR / "espn_standings_v4.json"
         if cache_file.exists():
             age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
             if age_hours < max_age_hours:
                 try:
                     with open(cache_file, "r", encoding="utf-8") as f:
-                        self.espn_standings = json.load(f)
-                    if len(self.espn_standings) > 50:
-                        return len(self.espn_standings)
+                        saved = json.load(f)
+                    if isinstance(saved, dict) and "global" in saved and len(saved["global"]) > 50:
+                        self.espn_standings = saved["global"]
+                        self.espn_standings_by_league = saved.get("by_league") or {}
+                        self.espn_womens_standings = saved.get("womens") or {}
+                        return len(self.espn_standings) + len(self.espn_womens_standings)
                 except Exception:
                     pass
 
         standings_map: Dict[str, Dict[str, Any]] = {}
+        by_league: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        womens_map: Dict[str, Dict[str, Any]] = {}
+
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            tasks = [
+            mens_tasks = [
                 self._fetch_espn_league(client, hkjc_code, espn_slug)
                 for hkjc_code, espn_slug in ESPN_LEAGUES.items()
             ]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            womens_tasks = [
+                self._fetch_espn_league(client, hkjc_code, espn_slug)
+                for hkjc_code, espn_slug in ESPN_WOMENS_LEAGUES.items()
+            ]
+            mens_res = await asyncio.gather(*mens_tasks, return_exceptions=True)
+            womens_res = await asyncio.gather(*womens_tasks, return_exceptions=True)
 
-        cup_codes = {"UCL", "UEL"}
-        for res in results:
-            if isinstance(res, dict):
+        cup_codes = {"UCL", "UEL", "ACL", "AFCC"}
+        for hkjc_code, res in zip(ESPN_LEAGUES.keys(), mens_res):
+            if isinstance(res, dict) and res:
+                by_league[hkjc_code] = res
                 for k, rec in res.items():
                     if k not in standings_map or (
                         standings_map[k].get("league_code") in cup_codes
@@ -809,14 +984,26 @@ class FootballDataHub:
                     ):
                         standings_map[k] = rec
 
+        for hkjc_code, res in zip(ESPN_WOMENS_LEAGUES.keys(), womens_res):
+            if isinstance(res, dict) and res:
+                by_league[hkjc_code] = res
+                womens_map.update(res)
+
         self.espn_standings = standings_map
-        if standings_map:
+        self.espn_standings_by_league = by_league
+        self.espn_womens_standings = womens_map
+
+        if standings_map or womens_map:
             try:
                 with open(cache_file, "w", encoding="utf-8") as f:
-                    json.dump(standings_map, f)
+                    json.dump(
+                        {"global": standings_map, "by_league": by_league, "womens": womens_map},
+                        f,
+                        separators=(",", ":"),
+                    )
             except Exception:
                 pass
-        return len(standings_map)
+        return len(standings_map) + len(womens_map)
 
     async def _fetch_espn_league(
         self, client: httpx.AsyncClient, hkjc_code: str, espn_slug: str
@@ -834,6 +1021,7 @@ class FootballDataHub:
                 total_teams = len(entries)
                 for idx, entry in enumerate(entries, start=1):
                     team = entry.get("team") or {}
+                    team_id = str(team.get("id") or "")
                     dname = team.get("displayName") or team.get("name") or ""
                     sname = team.get("shortDisplayName") or dname
                     stats = {s.get("name"): s.get("value") for s in (entry.get("stats") or [])}
@@ -848,6 +1036,7 @@ class FootballDataHub:
                     if gp == 0:
                         continue
                     record = {
+                        "team_id": team_id,
                         "league_code": hkjc_code,
                         "espn_slug": espn_slug,
                         "display_name": dname,
@@ -875,6 +1064,131 @@ class FootballDataHub:
             return out
         except Exception:
             return out
+
+    def lookup_espn_standing(
+        self, team_en: str, tourn_code: str, is_womens: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """League-scoped ESPN standings lookup first, then safe fallback."""
+        code = (tourn_code or "").upper()
+        if is_womens:
+            league_tbl = self.espn_standings_by_league.get(code) or self.espn_womens_standings
+            k = best_team_match(team_en, list(league_tbl.keys()), min_score=0.76)
+            return league_tbl.get(k) if k else None
+
+        # 1. Exact league match first (prevents Port FC -> FC Porto!)
+        league_tbl = self.espn_standings_by_league.get(code)
+        if league_tbl:
+            k = best_team_match(team_en, list(league_tbl.keys()), min_score=0.74)
+            if k:
+                return league_tbl[k]
+
+        # 2. For continental cups (UCL/UEL/ACL) or unknown codes, search global men's standings with strict threshold
+        if code in {"UCL", "UEL", "ACL", "AFCC", ""} or code not in self.espn_standings_by_league:
+            k = best_team_match(team_en, list(self.espn_standings.keys()), min_score=0.86)
+            if k:
+                return self.espn_standings[k]
+        return None
+
+    async def hydrate_espn_forms_for_matches(
+        self, matches: List[Dict[str, Any]], max_age_hours: float = 6.0
+    ) -> int:
+        """Fetch recent 5 completed matches from ESPN /teams/{id}/schedule for active matches."""
+        cache_file = CACHE_DIR / "espn_team_forms_v4.json"
+        if cache_file.exists() and not self.espn_team_forms:
+            age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
+            if age_hours < max_age_hours:
+                try:
+                    with open(cache_file, "r", encoding="utf-8") as f:
+                        self.espn_team_forms = json.load(f)
+                except Exception:
+                    self.espn_team_forms = {}
+
+        # Identify ESPN teams appearing in active matches that we don't have cached yet
+        to_fetch: Dict[str, Tuple[str, str]] = {}  # cache_key -> (espn_slug, team_id)
+        for m in matches:
+            tcode = (m.get("tournament", {}).get("code") or "").upper()
+            ten = (m.get("tournament", {}).get("name_en") or "").lower()
+            tch = m.get("tournament", {}).get("name_ch") or ""
+            is_w = (
+                tcode.endswith("W")
+                or "women" in ten
+                or "女" in tch
+                or "女" in (m.get("homeTeam", {}).get("name_ch") or "")
+                or "女" in (m.get("awayTeam", {}).get("name_ch") or "")
+            )
+            # Only fetch ESPN schedule for leagues not covered by football-data.co.uk (or cup/women's)
+            if tcode in HKJC_TO_FD_LEAGUE and not is_w:
+                continue
+            for side in ("homeTeam", "awayTeam"):
+                t_en = (m.get(side) or {}).get("name_en") or ""
+                rec = self.lookup_espn_standing(t_en, tcode, is_womens=is_w)
+                if rec and rec.get("team_id") and rec.get("espn_slug"):
+                    ckey = f"{rec['espn_slug']}:{rec['team_id']}"
+                    if ckey not in self.espn_team_forms:
+                        to_fetch[ckey] = (rec["espn_slug"], rec["team_id"])
+
+        if not to_fetch:
+            return len(self.espn_team_forms)
+
+        sem = asyncio.Semaphore(10)
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            async def _fetch_one(ckey: str, slug: str, tid: str) -> Tuple[str, List[Dict[str, Any]]]:
+                async with sem:
+                    url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/teams/{tid}/schedule"
+                    try:
+                        r = await client.get(url)
+                        if r.status_code != 200:
+                            return ckey, []
+                        evs = r.json().get("events") or []
+                        completed = []
+                        for ev in evs:
+                            comps = ev.get("competitions") or []
+                            if not comps:
+                                continue
+                            comp = comps[0]
+                            st = (comp.get("status") or {}).get("type") or {}
+                            if not st.get("completed"):
+                                continue
+                            competitors = comp.get("competitors") or []
+                            if len(competitors) != 2:
+                                continue
+                            me = next((c for c in competitors if str((c.get("team") or {}).get("id")) == tid), None)
+                            opp = next((c for c in competitors if c is not me), None)
+                            if not me or not opp:
+                                continue
+                            gf_raw = me.get("score")
+                            ga_raw = opp.get("score")
+                            gf = int(gf_raw.get("value")) if isinstance(gf_raw, dict) and gf_raw.get("value") is not None else int(float(gf_raw or 0))
+                            ga = int(ga_raw.get("value")) if isinstance(ga_raw, dict) and ga_raw.get("value") is not None else int(float(ga_raw or 0))
+                            iso_d = (ev.get("date") or "")[:10]
+                            venue = "H" if me.get("homeAway") == "home" else "A"
+                            res_ch = "W" if gf > ga else ("D" if gf == ga else "L")
+                            completed.append({
+                                "date": iso_d,
+                                "opponent": (opp.get("team") or {}).get("displayName") or "",
+                                "venue": venue,
+                                "gf": gf,
+                                "ga": ga,
+                                "score": f"{gf}-{ga}",
+                                "res": res_ch,
+                            })
+                        completed.sort(key=lambda x: x["date"])
+                        return ckey, completed[-5:]
+                    except Exception:
+                        return ckey, []
+
+            results = await asyncio.gather(*[_fetch_one(k, s, t) for k, (s, t) in to_fetch.items()])
+
+        for ckey, form_list in results:
+            if form_list:
+                self.espn_team_forms[ckey] = form_list
+
+        try:
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(self.espn_team_forms, f, separators=(",", ":"))
+        except Exception:
+            pass
+        return len(self.espn_team_forms)
 
 
 data_hub = FootballDataHub()

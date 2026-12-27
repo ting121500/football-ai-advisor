@@ -2,8 +2,8 @@ name: Update Football AI Advisor Data
 
 on:
   schedule:
-    # Auto-refresh live odds, 5-model ML predictions & parlays every 30 minutes 24/7
-    - cron: '*/30 * * * *'
+    # Auto-refresh live odds, filter ended matches, and run 6-model ML v4 every 15 minutes 24/7
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -30,19 +30,19 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Restore weekly 6-season dataset and trained v3 ML weights
+      - name: Restore weekly 6-season dataset and trained v4 ML weights
         uses: actions/cache@v4
         with:
           path: |
             data_cache/fd_historical_v3.json.gz
-            data_cache/ml_ensemble_v3.npz
-            data_cache/ml_ensemble_v3.json
-          key: ml-v3-${{ steps.week.outputs.key }}-${{ hashFiles('backend/predictor.py', 'backend/data_fetcher.py') }}
+            data_cache/ml_ensemble_v4.npz
+            data_cache/ml_ensemble_v4.json
+          key: ml-v4-${{ steps.week.outputs.key }}-${{ hashFiles('backend/predictor.py', 'backend/data_fetcher.py') }}
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Fetch live odds, run 5-model v3 ML ensemble, and export docs snapshot
+      - name: Fetch live odds, run 6-model v4 ML ensemble, and export docs snapshot
         run: python -m backend.export_static
 
       - name: Commit updated snapshot to GitHub Pages
