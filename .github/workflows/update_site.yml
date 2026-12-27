@@ -2,8 +2,8 @@ name: Update Football AI Advisor Data
 
 on:
   schedule:
-    # Auto-refresh live odds, track odds movement, settle results, and run 6-model ML v5 every 15 minutes 24/7
-    - cron: '*/15 * * * *'
+    # Off-peak 15-minute cron to avoid GitHub :00/:15/:30/:45 throttling; pair with cron-job.org workflow_dispatch for exact 15m cadence
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -40,6 +40,9 @@ jobs:
             data_cache/ml_ensemble_v7.json
             data_cache/calibration_v7.json
           key: ml-v7-${{ steps.week.outputs.key }}-${{ hashFiles('backend/predictor.py', 'backend/data_fetcher.py', 'backend/tracker.py', 'backend/backtest.py') }}
+          restore-keys: |
+            ml-v7-${{ steps.week.outputs.key }}-
+            ml-v7-
 
       - name: Install dependencies
         run: pip install -r requirements.txt
