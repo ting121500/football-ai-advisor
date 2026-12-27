@@ -1,8 +1,9 @@
 """
 Static Snapshot Exporter for GitHub Pages (24/7 Free Cloud Hosting)
-Fetches live HKJC 7-market odds (ended matches filtered out), 6-season historical data,
-ESPN standings & recent 5-match form, runs the 6-model v4 ML ensemble across all active matches,
-builds strictly upcoming top picks & parlays, and exports a self-contained static site into `docs/`.
+Fetches live HKJC 7-market odds (ended matches filtered out), rolling 6-season historical data,
+ESPN standings & recent 5-match form, tracks live odds movement (steam/drift), runs the 6-model
+v5 Regime-Specialized ML + Sniper Tier engine across all active matches, locks & settles live
+prediction results against official HKJC results, and exports a self-contained static site into `docs/`.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from typing import Any, Dict, List
 
 from .data_fetcher import data_hub, is_match_ended, is_match_started
 from .predictor import FootballPredictorEngine
+from .tracker import OddsMovementTracker, PredictionTracker
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
@@ -46,10 +48,23 @@ async def export_all() -> Dict[str, Any]:
     shutil.copy2(FRONTEND_DIR / "app.js", DOCS_DIR / "app.js")
     (DOCS_DIR / ".nojekyll").write_text("", encoding="utf-8")
 
+    # Initialize trackers and settle any finished predictions against official HKJC results
+    odds_tracker = OddsMovementTracker()
+    pred_tracker = PredictionTracker()
+    try:
+        official_results = await data_hub.fetch_hkjc_historic_results(days_back=4)
+        settled_now = pred_tracker.settle_pending(official_results, now_ts=now)
+        if settled_now:
+            print(f"Settled {settled_now} pending predictions against official HKJC results.")
+    except Exception as exc:
+        print(f"WARNING: Historic results settlement skipped: {exc}")
+
     snapshot_path = DATA_OUT_DIR / "snapshot.json"
     if not all_matches:
         print("WARNING: 0 active live HKJC matches fetched; preserving existing snapshot if present.")
         return {"exported": False, "matches": 0, "error": res.get("error")}
+
+    odds_movements = odds_tracker.update_and_analyze(all_matches, now_ts=now)
 
     league_counts: Dict[str, Dict[str, Any]] = {}
     for m in all_matches:
@@ -75,26 +90,34 @@ async def export_all() -> Dict[str, Any]:
 
     analyses: Dict[str, Dict[str, Any]] = {}
     top_pick_candidates: List[Dict[str, Any]] = []
+    match_tiers: Dict[str, str] = {}
 
     for m in all_matches:
         try:
-            an = predictor.analyze_match(m)
+            om = odds_movements.get(m["id"])
+            an = predictor.analyze_match(m, odds_movement=om)
             an_compact = dict(an)
             an_compact.pop("model_info", None)
             analyses[m["id"]] = an_compact
+            st = an["sniper_tier"]
+            match_tiers[m["id"]] = st["tier"]
 
             if m["id"] in upcoming_ids:
                 bp = an["summary"]["best_pick"]
                 if bp:
+                    tier_bonus = 28.0 if st["tier"] == "S" else (-32.0 if st["tier"] == "NO_BET" else 0.0)
                     cov_bonus = 10.0 if an["data_coverage"]["level"] == "full_ml" else (
                         4.0 if an["data_coverage"]["level"] == "espn_stats" else 0.0
                     )
                     cons_bonus = 6.0 if an["consensus"]["stable"] else -12.0
+                    steam_bonus = 5.0 if st.get("support_steam") else 0.0
                     rank_score = (
                         an["summary"]["confidence_pct"] * 1.15
                         + max(min(bp["ev"], 15.0), -8.0) * 1.8
                         + cov_bonus
                         + cons_bonus
+                        + tier_bonus
+                        + steam_bonus
                     )
                     top_pick_candidates.append({
                         "rank_score": round(rank_score, 2),
@@ -108,6 +131,12 @@ async def export_all() -> Dict[str, Any]:
                         "awayTeam": m["awayTeam"],
                         "data_badge": an["data_coverage"]["badge"],
                         "consensus": an["consensus"],
+                        "sniper_tier": st,
+                        "odds_movement": {
+                            "has_steam": bool(om and om["has_steam"]),
+                            "has_drift": bool(om and om["has_drift"]),
+                            "alerts": (om or {}).get("alerts", [])[:1],
+                        },
                         "confidence_pct": an["summary"]["confidence_pct"],
                         "confidence_stars": an["summary"]["confidence_stars"],
                         "confidence_label": an["summary"]["confidence_label"],
@@ -118,10 +147,20 @@ async def export_all() -> Dict[str, Any]:
             continue
 
     top_pick_candidates.sort(key=lambda x: x["rank_score"], reverse=True)
-    parlays_data = predictor.build_parlays(all_matches, now_ts=now)
+    qualified_picks = [x for x in top_pick_candidates if x["sniper_tier"]["tier"] != "NO_BET"]
+    export_picks = (qualified_picks if len(qualified_picks) >= 4 else top_pick_candidates)[:20]
+
+    # Lock pre-match S/A tier picks into the immutable live verification ledger
+    recorded_now = pred_tracker.record_picks(qualified_picks, now_ts=now)
+    if recorded_now:
+        print(f"Locked {recorded_now} new pre-match picks into predictions_ledger.json.")
+
+    parlays_data = predictor.build_parlays(all_matches, odds_movements=odds_movements, now_ts=now)
+    tracker_summary = pred_tracker.build_summary()
 
     compact_matches = []
     for m in all_matches:
+        om = odds_movements.get(m["id"])
         compact_matches.append({
             "id": m["id"],
             "frontEndId": m["frontEndId"],
@@ -134,6 +173,13 @@ async def export_all() -> Dict[str, Any]:
             "awayTeam": m["awayTeam"],
             "tournament": m["tournament"],
             "runningResult": m.get("runningResult"),
+            "tier": match_tiers.get(m["id"], "A"),
+            "odds_movement": {
+                "has_steam": bool(om and om["has_steam"]),
+                "has_drift": bool(om and om["has_drift"]),
+                "steam_side": om.get("steam_side") if om else None,
+                "steam_delta_pct": om.get("steam_delta_pct", 0.0) if om else 0.0,
+            },
             "odds": {"HAD": m["odds"].get("HAD")},
         })
 
@@ -147,11 +193,12 @@ async def export_all() -> Dict[str, Any]:
         "matches": compact_matches,
         "model": metrics,
         "top_picks": {
-            "count": min(20, len(top_pick_candidates)),
+            "count": len(export_picks),
             "total_scanned": len(upcoming),
-            "picks": top_pick_candidates[:20],
+            "picks": export_picks,
         },
         "parlays": parlays_data,
+        "tracker": tracker_summary,
         "analyses": analyses,
     }
 

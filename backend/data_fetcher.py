@@ -17,7 +17,7 @@ import io
 import json
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -162,6 +162,70 @@ query matchList($startIndex: Int, $endIndex: Int,$startDate: String, $endDate: S
   }
 """
 
+HKJC_HISTORIC_RESULTS_QUERY = """
+query matchResults($startDate: String, $endDate: String, $startIndex: Int,$endIndex: Int,$teamId: String) {
+    timeOffset {
+    fb
+    }
+    matchNumByDate(startDate: $startDate, endDate: $endDate, teamId: $teamId) {
+    total
+    }
+    matches: matchResult(startDate: $startDate, endDate: $endDate, startIndex: $startIndex,endIndex: $endIndex, teamId: $teamId) {
+    id
+    status
+    frontEndId
+    matchDayOfWeek
+    matchNumber
+    matchDate
+    kickOffTime
+    sequence
+    homeTeam {
+        id
+        name_en
+        name_ch
+    }
+    awayTeam {
+        id
+        name_en
+        name_ch
+    }
+    tournament {
+        code
+        name_en
+        name_ch
+    }
+    results {
+        homeResult
+        awayResult
+        ttlCornerResult
+        resultConfirmType
+        payoutConfirmed
+        stageId
+        resultType
+        sequence
+    }
+    poolInfo {
+        payoutRefundPools
+        refundPools
+        ntsInfo
+        entInfo
+        definedPools
+        ngsInfo {
+        str
+        name_en
+        name_ch
+        instNo
+        }
+        agsInfo {
+        str
+        name_en
+        name_ch
+        }
+    }
+    }
+}
+"""
+
 FD_LEAGUES = [
     "E0", "E1", "E2", "E3",
     "SC0", "SC1",
@@ -171,7 +235,20 @@ FD_LEAGUES = [
     "F1", "F2",
     "B1", "N1", "P1", "T1", "G1",
 ]
-FD_SEASONS = ["2122", "2223", "2324", "2425", "2526", "2627"]
+
+
+def get_dynamic_fd_seasons(num_seasons: int = 6) -> List[str]:
+    """Automatically compute rolling football season codes (e.g. ['2122', ..., '2627']) from current date."""
+    now_dt = datetime.now(timezone.utc)
+    # European season starts in July/August
+    cur_start_yr = now_dt.year if now_dt.month >= 7 else (now_dt.year - 1)
+    seasons = []
+    for y in range(cur_start_yr - num_seasons + 1, cur_start_yr + 1):
+        seasons.append(f"{y % 100:02d}{(y + 1) % 100:02d}")
+    return seasons
+
+
+FD_SEASONS = get_dynamic_fd_seasons(6)
 FD_EXTRA_LEAGUES = ["JPN", "USA", "BRA", "DNK", "AUT", "SWZ", "SWE", "NOR", "POL"]
 
 # HKJC tournament code -> football-data.co.uk league code (for league-scoped historical matching)
@@ -807,8 +884,9 @@ class FootballDataHub:
 
         sem = asyncio.Semaphore(16)
         tasks = []
+        active_seasons = get_dynamic_fd_seasons(6)
         async with httpx.AsyncClient(timeout=22.0, follow_redirects=True) as client:
-            for season in FD_SEASONS:
+            for season in active_seasons:
                 for league in FD_LEAGUES:
                     url = f"https://www.football-data.co.uk/mmz4281/{season}/{league}.csv"
                     tasks.append(self._fetch_fd_csv(client, sem, url, season, league, extra=False))
@@ -1189,6 +1267,68 @@ class FootballDataHub:
         except Exception:
             pass
         return len(self.espn_team_forms)
+
+    async def fetch_hkjc_historic_results(self, days_back: int = 4) -> Dict[str, Dict[str, Any]]:
+        """Fetch official HKJC settled FT/HT scores & total corners for the past `days_back` days."""
+        hkt = timezone(timedelta(hours=8))
+        now_hkt = datetime.now(hkt)
+        end_str = now_hkt.strftime("%Y-%m-%d")
+        start_str = (now_hkt - timedelta(days=days_back)).strftime("%Y-%m-%d")
+
+        out: Dict[str, Dict[str, Any]] = {}
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                for start_idx in (1, 51, 101):
+                    payload = {
+                        "operationName": "matchResults",
+                        "variables": {
+                            "startDate": start_str,
+                            "endDate": end_str,
+                            "startIndex": start_idx,
+                            "endIndex": start_idx + 49,
+                            "teamId": None,
+                        },
+                        "query": HKJC_HISTORIC_RESULTS_QUERY,
+                    }
+                    r = await client.post(HKJC_GRAPHQL_URL, json=payload, headers=HKJC_HEADERS)
+                    if r.status_code != 200:
+                        break
+                    data = (r.json().get("data") or {})
+                    matches = data.get("matches") or []
+                    if not matches:
+                        break
+                    for m in matches:
+                        mid = str(m.get("id") or "")
+                        res_list = m.get("results") or []
+                        ft_h = ft_a = ht_h = ht_a = corners_tot = None
+                        for row in res_list:
+                            rt = row.get("resultType")
+                            st_id = row.get("stageId")
+                            hr = row.get("homeResult")
+                            ar = row.get("awayResult")
+                            if rt == 1 and hr is not None and ar is not None and hr >= 0 and ar >= 0:
+                                if st_id == 3:
+                                    ht_h, ht_a = int(hr), int(ar)
+                                elif st_id == 5:
+                                    ft_h, ft_a = int(hr), int(ar)
+                            elif rt == 2 and st_id == 5 and hr is not None and ar is not None and hr >= 0 and ar >= 0:
+                                corners_tot = int(hr) + int(ar)
+                        if mid and ft_h is not None and ft_a is not None:
+                            out[mid] = {
+                                "id": mid,
+                                "frontEndId": m.get("frontEndId") or "",
+                                "ft_h": ft_h,
+                                "ft_a": ft_a,
+                                "ht_h": ht_h,
+                                "ht_a": ht_a,
+                                "corners_total": corners_tot,
+                            }
+                    total_avail = int(((data.get("matchNumByDate") or {}).get("total")) or 0)
+                    if start_idx + 49 >= total_avail:
+                        break
+        except Exception:
+            pass
+        return out
 
 
 data_hub = FootballDataHub()

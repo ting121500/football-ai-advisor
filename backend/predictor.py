@@ -1,23 +1,13 @@
 """
-Deep-Trained v4 6-Model Stacking ML + Quantitative Football Prediction & Parlay Engine
+Deep-Trained v5 6-Model Regime-Specialized Stacking ML + Sniper Tier + Live Odds Movement Engine
 
-Upgrades in v4:
-1. 42 Domain-Rich Pre-Match Features (zero chronological leakage):
-   - League-Normalized Attack/Defense Ratios & Rolling League Baselines (home win rate, draw rate, avg goals, avg corners)
-   - Logit-Space Market Odds Features (log(p_h/p_d), log(p_a/p_d), log(p_h/p_a)) + Market-vs-Model Edge Signals
-   - Elo, Short (3g) / Medium (5g) / Long (10g) PPG, Venue-Specific Form, Opponent-Adjusted SoS Form
-   - Rest Days / Fixture Fatigue, Consecutive Streak, xG Regression, Shot Conversion Efficiency
-   - Half-Time & Second-Half Splits, Recent BTTS Rate, Corner Rates, Devigged O/U 2.5 Odds
-2. 6-Model Diverse Stacking Ensemble with Internal CV Hyperparameter Tuning:
-   - Model 1: Auto-Tuned L2 Softmax Logistic Regression (CV-selected L2)
-   - Model 2: Interaction-Term L2 Softmax Logistic Regression (explicit 2nd-order football interactions)
-   - Model 3: Deep 2-Hidden-Layer Neural Network (Deep MLP, 42 -> 24 -> 12 -> 3, tanh)
-   - Model 4: Wide Smooth-ReLU Neural Network (Softplus MLP, 42 -> 22 -> 3)
-   - Model 5: True Depth-3 Histogram Gradient Boosted Decision Trees (up to 8 leaves/tree)
-   - Model 6: League-Calibrated Dixon-Coles Poisson Statistical Model
-3. Dedicated 3-Model ML BTTS (兩隊都有入球) Classifier + Temperature Calibration + ECE + Flat-Stake EV Backtest
-4. League-Scoped Team Matching + ESPN Women's & Recent-5 Form Fallback + Market-Implied Profile Fallback
-5. Strict Upcoming-Match Filtering for Top Picks & Smart Parlays
+Upgrades in v5:
+1. 5-Fold Expanding-Window Walk-Forward CV (chronological hyperparameter tuning with zero leakage)
+2. Automatic Feature Pruning (`active_feature_mask_1x2`) — removes noisy features verified on internal CV
+3. Regime-Specialized 6-Model Stacking + Dual Temperature Calibration:
+   - Close-Match Regime (`max(mp_h, mp_a) < 0.52`) vs Clear-Favorite Regime (`>= 0.52`)
+4. Live Odds Movement Integration (Sharp Steam Boost & Adverse Drift Warning)
+5. 🎯 Sniper Tier (S-Tier 高命中狙擊 / A-Tier 精選重心 / 🛑 NO_BET 建議跳過) with out-of-sample S-Tier verification
 """
 
 from __future__ import annotations
@@ -45,8 +35,23 @@ from .data_fetcher import (
 MAX_GOALS = 8
 MAX_HALF_GOALS = 5
 MAX_CORNERS = 26
-MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v4.npz"
-MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v4.json"
+MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v5.npz"
+MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v5.json"
+
+FEATURE_NAMES = (
+    "elo_diff", "ppg3_diff", "ppg5_diff", "ppg10_diff", "sos_ppg5_diff",
+    "venue_ppg_diff", "venue_gf_diff", "venue_ga_diff", "gf5_diff", "ga5_diff",
+    "xgf5_diff", "xga5_diff", "xg_luck_diff", "sot_diff", "streak_diff",
+    "rest_diff", "fatigue_diff", "exp_hg", "exp_ag", "exp_tot_goals",
+    "recent_over25", "ht_ppg_diff", "exp_ht_diff", "sh_diff", "exp_corn_tot",
+    "recent_corn_tot", "shots_for_tot", "rel_att_h_def_a", "rel_att_a_def_h",
+    "lg_tot", "lg_draw", "lg_hwin", "logit_h_d", "logit_a_d", "logit_h_a",
+    "elo_vs_mkt_h", "dc_vs_mkt_h", "abs_logit_gap", "mp_o25", "dc_vs_mkt_o25",
+    "recent_btts", "shot_conv_diff",
+)
+# Core market, Elo, expected goals, and league baseline features protected from pruning
+PROTECTED_1X2_FEATURES = {0, 2, 17, 18, 19, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39}
+FAV_REGIME_THRESHOLD = 0.52
 
 HFT_LABELS_CH = {
     "H:H": "主主", "H:D": "主和", "H:A": "主客",
@@ -199,19 +204,76 @@ class SoftmaxLogisticModel:
 
 
 def _select_best_l2(
-    X_tr: np.ndarray, y_tr: np.ndarray, w_tr: np.ndarray, n_classes: int, grid: List[float]
-) -> float:
-    """Chronological internal 85/15 split inside training data to auto-tune L2 without touching final val set."""
-    sp = int(len(X_tr) * 0.85)
+    X_tr: np.ndarray, y_tr: np.ndarray, w_tr: np.ndarray, n_classes: int, grid: List[float], n_folds: int = 5
+) -> Tuple[float, float]:
+    """5-Fold Expanding-Window Walk-Forward CV inside training data (strictly zero leakage into final val set)."""
+    n = len(X_tr)
+    cuts = [int(n * frac) for frac in np.linspace(0.45, 0.90, n_folds)]
+    ends = cuts[1:] + [n]
     best_l2 = grid[0]
     best_ll = 1e9
     for l2 in grid:
-        m = SoftmaxLogisticModel(n_classes, l2=l2).fit(X_tr[:sp], y_tr[:sp], w_tr[:sp])
-        ll = _log_loss_score(y_tr[sp:], m.predict_proba(X_tr[sp:]))
-        if ll < best_ll:
-            best_ll = ll
+        fold_lls: List[float] = []
+        for sp, ed in zip(cuts, ends):
+            if ed - sp < 100:
+                continue
+            m = SoftmaxLogisticModel(n_classes, l2=l2).fit(X_tr[:sp], y_tr[:sp], w_tr[:sp])
+            fold_lls.append(_log_loss_score(y_tr[sp:ed], m.predict_proba(X_tr[sp:ed])))
+        avg_ll = float(np.mean(fold_lls)) if fold_lls else 1e9
+        if avg_ll < best_ll:
+            best_ll = avg_ll
             best_l2 = l2
-    return best_l2
+    return best_l2, best_ll
+
+
+def _prune_noisy_1x2_features(
+    X_tr_raw: np.ndarray, y_tr: np.ndarray, w_tr: np.ndarray, l2: float
+) -> Tuple[np.ndarray, List[str]]:
+    """
+    Automatic feature pruning strictly on internal chronological split of training data.
+    Zeroes each non-protected standardized feature on internal validation; if removing it
+    reduces log-loss, verifies that refitting on the pruned subset improves/maintains log-loss.
+    """
+    d = X_tr_raw.shape[1]
+    sp = int(len(X_tr_raw) * 0.82)
+    sc = StandardScalerNP()
+    Xt = sc.fit_transform(X_tr_raw[:sp])
+    Xv = sc.transform(X_tr_raw[sp:])
+    yt, yv = y_tr[:sp], y_tr[sp:]
+    wt = w_tr[:sp]
+
+    base_model = SoftmaxLogisticModel(3, l2=l2).fit(Xt, yt, wt)
+    base_ll = _log_loss_score(yv, base_model.predict_proba(Xv))
+
+    candidate_drop: List[int] = []
+    for j in range(d):
+        if j in PROTECTED_1X2_FEATURES:
+            continue
+        Xv_mod = Xv.copy()
+        Xv_mod[:, j] = 0.0
+        mod_ll = _log_loss_score(yv, base_model.predict_proba(Xv_mod))
+        if mod_ll < base_ll - 0.00012:
+            candidate_drop.append(j)
+
+    mask = np.ones(d, dtype=bool)
+    if candidate_drop:
+        cand_mask = mask.copy()
+        cand_mask[candidate_drop] = False
+        pruned_model = SoftmaxLogisticModel(3, l2=l2).fit(Xt[:, cand_mask], yt, wt)
+        pruned_ll = _log_loss_score(yv, pruned_model.predict_proba(Xv[:, cand_mask]))
+        if pruned_ll <= base_ll + 5e-5:
+            mask = cand_mask
+
+    dropped = [FEATURE_NAMES[j] for j in range(d) if not mask[j]]
+    return mask, dropped
+
+
+def _max_fav_prob_from_raw_X(X_raw: np.ndarray) -> np.ndarray:
+    """Reconstruct max(mp_h, mp_a) from logit_h_d (col 32) and logit_a_d (col 33) for regime routing."""
+    eh = np.exp(np.clip(X_raw[:, 32], -10.0, 10.0))
+    ea = np.exp(np.clip(X_raw[:, 33], -10.0, 10.0))
+    denom = eh + 1.0 + ea
+    return np.maximum(eh / denom, ea / denom)
 
 
 class NeuralNetClassifier:
@@ -1104,7 +1166,7 @@ class TeamRatingState:
 
 
 # ---------------------------------------------------------------------------
-# Main v4 6-Model Stacking Predictor + Parlay Engine
+# Main v5 6-Model Regime-Specialized Stacking Predictor + Sniper + Parlay Engine
 # ---------------------------------------------------------------------------
 
 class FootballPredictorEngine:
@@ -1112,16 +1174,22 @@ class FootballPredictorEngine:
         self.hub = hub
         self.state = TeamRatingState()
         self.scaler: Optional[StandardScalerNP] = None
+        self.scaler_1x2: Optional[StandardScalerNP] = None
         self.scaler_inter: Optional[StandardScalerNP] = None
+        self.active_mask_1x2: np.ndarray = np.ones(len(FEATURE_NAMES), dtype=bool)
 
-        # 6-Model 1X2 Stacking Ensemble
+        # 6-Model 1X2 Regime-Specialized Stacking Ensemble
         self.m1_lr: Optional[SoftmaxLogisticModel] = None
         self.m2_inter_lr: Optional[SoftmaxLogisticModel] = None
         self.m3_deep_mlp: Optional[DeepMLPClassifier] = None
         self.m4_wide_mlp: Optional[NeuralNetClassifier] = None
         self.m5_gbdt: Optional[Depth3GBDTNP] = None
         self.stack_w_1x2: np.ndarray = np.array([0.28, 0.22, 0.16, 0.12, 0.17, 0.05], dtype=float)
+        self.stack_w_close: np.ndarray = np.array([0.28, 0.22, 0.16, 0.12, 0.17, 0.05], dtype=float)
+        self.stack_w_fav: np.ndarray = np.array([0.28, 0.22, 0.16, 0.12, 0.17, 0.05], dtype=float)
         self.temp_1x2: float = 1.0
+        self.temp_close: float = 1.0
+        self.temp_fav: float = 1.0
 
         # 3-Model Over/Under 2.5 Stacking Ensemble
         self.ou_lr: Optional[SoftmaxLogisticModel] = None
@@ -1201,6 +1269,7 @@ class FootballPredictorEngine:
                     meta = json.load(f)
                 if meta.get("n_samples") == n_samples and n_samples > 500:
                     self._load_weights(np.load(MODEL_CACHE_PATH), meta)
+                    self.metrics["espn_teams_tracked"] = len(self.hub.espn_standings) + len(self.hub.espn_womens_standings)
                     self._ready = True
                     return self.metrics
             except Exception:
@@ -1223,8 +1292,8 @@ class FootballPredictorEngine:
         # Chronological 80/20 strictly out-of-sample validation split
         split = int(n_samples * 0.80)
         sc_val = StandardScalerNP()
-        X_tr = sc_val.fit_transform(X[:split])
-        X_val = sc_val.transform(X[split:])
+        X_tr_full = sc_val.fit_transform(X[:split])
+        X_val_full = sc_val.transform(X[split:])
 
         sc_iv = StandardScalerNP()
         Xi_tr = sc_iv.fit_transform(_augment_interactions(X[:split]))
@@ -1236,51 +1305,102 @@ class FootballPredictorEngine:
         w_tr = time_w[:split]
         DC_val = DC[split:]
 
-        # Auto-tune L2 regularization via internal chronological holdout (zero leakage into final val)
-        best_l2_1x2 = _select_best_l2(X_tr, y1_tr, w_tr, 3, [12.0, 30.0, 65.0, 120.0])
-        best_l2_inter = _select_best_l2(Xi_tr, y1_tr, w_tr, 3, [25.0, 60.0, 120.0, 220.0])
-        best_l2_ou = _select_best_l2(X_tr, yo_tr, w_tr, 2, [12.0, 30.0, 65.0, 120.0])
-        best_l2_btts = _select_best_l2(X_tr, yb_tr, w_tr, 2, [12.0, 30.0, 65.0, 120.0])
+        # 5-Fold Expanding-Window Walk-Forward CV for L2 regularization (zero leakage into final val)
+        best_l2_1x2_init, _ = _select_best_l2(X_tr_full, y1_tr, w_tr, 3, [15.0, 35.0, 75.0, 140.0], n_folds=5)
+
+        # Automatic Feature Pruning strictly on training split (1X2 models only; keeps HT/corner/O/U features intact)
+        self.active_mask_1x2, dropped_features = _prune_noisy_1x2_features(
+            X[:split], y1_tr, w_tr, best_l2_1x2_init
+        )
+        sc_1x2_v = StandardScalerNP()
+        X1_tr = sc_1x2_v.fit_transform(X[:split][:, self.active_mask_1x2])
+        X1_val = sc_1x2_v.transform(X[split:][:, self.active_mask_1x2])
+
+        best_l2_1x2, wf_cv_ll_1x2 = _select_best_l2(X1_tr, y1_tr, w_tr, 3, [15.0, 35.0, 75.0, 140.0], n_folds=5)
+        best_l2_inter, _ = _select_best_l2(Xi_tr, y1_tr, w_tr, 3, [30.0, 70.0, 140.0, 240.0], n_folds=5)
+        best_l2_ou, _ = _select_best_l2(X_tr_full, yo_tr, w_tr, 2, [15.0, 35.0, 75.0, 140.0], n_folds=5)
+        best_l2_btts, _ = _select_best_l2(X_tr_full, yb_tr, w_tr, 2, [15.0, 35.0, 75.0, 140.0], n_folds=5)
 
         # Train 5 ML models + Dixon-Coles (Model 6) on chronological training split
-        v_m1 = SoftmaxLogisticModel(3, l2=best_l2_1x2).fit(X_tr, y1_tr, w_tr)
+        v_m1 = SoftmaxLogisticModel(3, l2=best_l2_1x2).fit(X1_tr, y1_tr, w_tr)
         v_m2 = SoftmaxLogisticModel(3, l2=best_l2_inter).fit(Xi_tr, y1_tr, w_tr)
-        v_m3 = DeepMLPClassifier(3, h1=24, h2=12, l2=48.0, seed=42).fit(X_tr, y1_tr, w_tr)
-        v_m4 = NeuralNetClassifier(3, hidden=22, l2=40.0, activation="softplus", seed=108).fit(X_tr, y1_tr, w_tr)
-        v_m5 = Depth3GBDTNP(3, n_estimators=65, lr=0.055, n_bins=8).fit(X_tr, y1_tr, w_tr)
+        v_m3 = DeepMLPClassifier(3, h1=24, h2=12, l2=48.0, seed=42).fit(X1_tr, y1_tr, w_tr)
+        v_m4 = NeuralNetClassifier(3, hidden=22, l2=40.0, activation="softplus", seed=108).fit(X1_tr, y1_tr, w_tr)
+        v_m5 = Depth3GBDTNP(3, n_estimators=65, lr=0.055, n_bins=8).fit(X1_tr, y1_tr, w_tr)
 
         val_list_1x2 = [
-            v_m1.predict_proba(X_val),
+            v_m1.predict_proba(X1_val),
             v_m2.predict_proba(Xi_val),
-            v_m3.predict_proba(X_val),
-            v_m4.predict_proba(X_val),
-            v_m5.predict_proba(X_val),
+            v_m3.predict_proba(X1_val),
+            v_m4.predict_proba(X1_val),
+            v_m5.predict_proba(X1_val),
             DC_val,
         ]
-        # Auto-optimize 6-model stacking weights & temperature scaling
+        # Global 6-model stacking + temperature (baseline fallback)
         self.stack_w_1x2 = _fit_stacking_weights(y1_val, val_list_1x2, floor=0.02)
-        raw_val_1x2 = sum(wi * pi for wi, pi in zip(self.stack_w_1x2, val_list_1x2))
-        self.temp_1x2 = _fit_temperature(y1_val, raw_val_1x2)
-        cal_val_1x2 = _apply_temperature(raw_val_1x2, self.temp_1x2)
+        raw_val_global = sum(wi * pi for wi, pi in zip(self.stack_w_1x2, val_list_1x2))
+        self.temp_1x2 = _fit_temperature(y1_val, raw_val_global)
+
+        # Regime-Specialized Stacking: Close Matches (< 0.52) vs Clear-Favorite Matches (>= 0.52)
+        val_fav_prob = _max_fav_prob_from_raw_X(X[split:])
+        mask_fav = val_fav_prob >= FAV_REGIME_THRESHOLD
+        mask_close = ~mask_fav
+
+        if int(np.sum(mask_close)) >= 400 and int(np.sum(mask_fav)) >= 400:
+            self.stack_w_close = _fit_stacking_weights(
+                y1_val[mask_close], [p[mask_close] for p in val_list_1x2], floor=0.02
+            )
+            raw_close = sum(wi * pi[mask_close] for wi, pi in zip(self.stack_w_close, val_list_1x2))
+            self.temp_close = _fit_temperature(y1_val[mask_close], raw_close)
+
+            self.stack_w_fav = _fit_stacking_weights(
+                y1_val[mask_fav], [p[mask_fav] for p in val_list_1x2], floor=0.02
+            )
+            raw_fav = sum(wi * pi[mask_fav] for wi, pi in zip(self.stack_w_fav, val_list_1x2))
+            self.temp_fav = _fit_temperature(y1_val[mask_fav], raw_fav)
+
+            cal_val_1x2 = np.zeros_like(raw_val_global)
+            cal_val_1x2[mask_close] = _apply_temperature(raw_close, self.temp_close)
+            cal_val_1x2[mask_fav] = _apply_temperature(raw_fav, self.temp_fav)
+        else:
+            self.stack_w_close = self.stack_w_1x2.copy()
+            self.stack_w_fav = self.stack_w_1x2.copy()
+            self.temp_close = self.temp_1x2
+            self.temp_fav = self.temp_1x2
+            cal_val_1x2 = _apply_temperature(raw_val_global, self.temp_1x2)
 
         acc_1x2 = float(np.mean(np.argmax(cal_val_1x2, axis=1) == y1_val))
         ll_1x2 = _log_loss_score(y1_val, cal_val_1x2)
         brier_1x2 = _brier_score(y1_val, cal_val_1x2)
         ece_1x2 = _ece_score(y1_val, cal_val_1x2)
 
-        # High-consensus validation accuracy (5/5 ML unanimous + >= 58% calibrated probability)
+        # High-consensus validation accuracy (5/5 ML unanimous + >= 58% calibrated prob, apples-to-apples with v4)
         preds_ml = np.stack([np.argmax(p, axis=1) for p in val_list_1x2[:5]], axis=0)
-        unanimous = (
+        unanimous_5 = (
             (preds_ml[0] == preds_ml[1])
             & (preds_ml[1] == preds_ml[2])
             & (preds_ml[2] == preds_ml[3])
             & (preds_ml[3] == preds_ml[4])
-            & (np.max(cal_val_1x2, axis=1) >= 0.58)
         )
+        unanimous = unanimous_5 & (np.max(cal_val_1x2, axis=1) >= 0.58)
         high_conf_acc = float(np.mean(np.argmax(cal_val_1x2[unanimous], axis=1) == y1_val[unanimous])) if np.sum(unanimous) >= 20 else acc_1x2
         high_conf_n = int(np.sum(unanimous))
 
-        # Simulated flat-stake backtest on unseen validation matches (moderate odds 1.50-3.80, positive EV >= +4%)
+        # S-Tier Sniper out-of-sample hit rate (6/6 unanimous + spread <= 7.5% + calibrated prob >= 66%)
+        top_cls_val = np.argmax(cal_val_1x2, axis=1)
+        dc_pred_val = np.argmax(DC_val, axis=1)
+        ml_top_probs = np.stack([p[np.arange(len(y1_val)), top_cls_val] for p in val_list_1x2[:5]], axis=0)
+        val_spread = np.max(ml_top_probs, axis=0) - np.min(ml_top_probs, axis=0)
+        s_tier_mask = (
+            unanimous_5
+            & (preds_ml[0] == dc_pred_val)
+            & (val_spread <= 0.075)
+            & (np.max(cal_val_1x2, axis=1) >= 0.66)
+        )
+        s_tier_n = int(np.sum(s_tier_mask))
+        s_tier_acc = float(np.mean(top_cls_val[s_tier_mask] == y1_val[s_tier_mask])) if s_tier_n >= 20 else high_conf_acc
+
+        # Simulated flat-stake backtest on unseen validation matches (moderate odds 1.45-3.80, positive EV >= +4%)
         val_odds = odds_1x2[split:]
         ev_bets = ev_wins = 0
         ev_profit = 0.0
@@ -1307,10 +1427,10 @@ class FootballPredictorEngine:
                     ev_profit -= 1.0
 
         # Over/Under 2.5 3-Model Stacking Ensemble
-        v_ou1 = SoftmaxLogisticModel(2, l2=best_l2_ou).fit(X_tr, yo_tr, w_tr)
-        v_ou2 = NeuralNetClassifier(2, hidden=18, l2=35.0, activation="tanh", seed=7).fit(X_tr, yo_tr, w_tr)
-        v_ou3 = Depth3GBDTNP(2, n_estimators=55, lr=0.055, n_bins=8).fit(X_tr, yo_tr, w_tr)
-        val_list_ou = [v_ou1.predict_proba(X_val), v_ou2.predict_proba(X_val), v_ou3.predict_proba(X_val)]
+        v_ou1 = SoftmaxLogisticModel(2, l2=best_l2_ou).fit(X_tr_full, yo_tr, w_tr)
+        v_ou2 = NeuralNetClassifier(2, hidden=18, l2=35.0, activation="tanh", seed=7).fit(X_tr_full, yo_tr, w_tr)
+        v_ou3 = Depth3GBDTNP(2, n_estimators=55, lr=0.055, n_bins=8).fit(X_tr_full, yo_tr, w_tr)
+        val_list_ou = [v_ou1.predict_proba(X_val_full), v_ou2.predict_proba(X_val_full), v_ou3.predict_proba(X_val_full)]
         self.stack_w_ou = _fit_stacking_weights(yo_val, val_list_ou, floor=0.05)
         raw_val_ou = sum(wi * pi for wi, pi in zip(self.stack_w_ou, val_list_ou))
         self.temp_ou = _fit_temperature(yo_val, raw_val_ou)
@@ -1319,10 +1439,10 @@ class FootballPredictorEngine:
         ll_ou = _log_loss_score(yo_val, cal_val_ou)
 
         # BTTS (兩隊都有入球) Dedicated 3-Model Stacking Ensemble
-        v_bt1 = SoftmaxLogisticModel(2, l2=best_l2_btts).fit(X_tr, yb_tr, w_tr)
-        v_bt2 = NeuralNetClassifier(2, hidden=16, l2=35.0, activation="tanh", seed=23).fit(X_tr, yb_tr, w_tr)
-        v_bt3 = Depth3GBDTNP(2, n_estimators=50, lr=0.055, n_bins=8).fit(X_tr, yb_tr, w_tr)
-        val_list_bt = [v_bt1.predict_proba(X_val), v_bt2.predict_proba(X_val), v_bt3.predict_proba(X_val)]
+        v_bt1 = SoftmaxLogisticModel(2, l2=best_l2_btts).fit(X_tr_full, yb_tr, w_tr)
+        v_bt2 = NeuralNetClassifier(2, hidden=16, l2=35.0, activation="tanh", seed=23).fit(X_tr_full, yb_tr, w_tr)
+        v_bt3 = Depth3GBDTNP(2, n_estimators=50, lr=0.055, n_bins=8).fit(X_tr_full, yb_tr, w_tr)
+        val_list_bt = [v_bt1.predict_proba(X_val_full), v_bt2.predict_proba(X_val_full), v_bt3.predict_proba(X_val_full)]
         self.stack_w_btts = _fit_stacking_weights(yb_val, val_list_bt, floor=0.05)
         raw_val_bt = sum(wi * pi for wi, pi in zip(self.stack_w_btts, val_list_bt))
         self.temp_btts = _fit_temperature(yb_val, raw_val_bt)
@@ -1332,14 +1452,16 @@ class FootballPredictorEngine:
         # Refit final production models on 100% of 6-season historical matches
         self.scaler = StandardScalerNP()
         X_all = self.scaler.fit_transform(X)
+        self.scaler_1x2 = StandardScalerNP()
+        X1_all = self.scaler_1x2.fit_transform(X[:, self.active_mask_1x2])
         self.scaler_inter = StandardScalerNP()
         Xi_all = self.scaler_inter.fit_transform(_augment_interactions(X))
 
-        self.m1_lr = SoftmaxLogisticModel(3, l2=best_l2_1x2).fit(X_all, y1, time_w)
+        self.m1_lr = SoftmaxLogisticModel(3, l2=best_l2_1x2).fit(X1_all, y1, time_w)
         self.m2_inter_lr = SoftmaxLogisticModel(3, l2=best_l2_inter).fit(Xi_all, y1, time_w)
-        self.m3_deep_mlp = DeepMLPClassifier(3, h1=24, h2=12, l2=48.0, seed=42).fit(X_all, y1, time_w)
-        self.m4_wide_mlp = NeuralNetClassifier(3, hidden=22, l2=40.0, activation="softplus", seed=108).fit(X_all, y1, time_w)
-        self.m5_gbdt = Depth3GBDTNP(3, n_estimators=65, lr=0.055, n_bins=8).fit(X_all, y1, time_w)
+        self.m3_deep_mlp = DeepMLPClassifier(3, h1=24, h2=12, l2=48.0, seed=42).fit(X1_all, y1, time_w)
+        self.m4_wide_mlp = NeuralNetClassifier(3, hidden=22, l2=40.0, activation="softplus", seed=108).fit(X1_all, y1, time_w)
+        self.m5_gbdt = Depth3GBDTNP(3, n_estimators=65, lr=0.055, n_bins=8).fit(X1_all, y1, time_w)
 
         self.ou_lr = SoftmaxLogisticModel(2, l2=best_l2_ou).fit(X_all, yo, time_w)
         self.ou_mlp = NeuralNetClassifier(2, hidden=18, l2=35.0, activation="tanh", seed=7).fit(X_all, yo, time_w)
@@ -1356,7 +1478,7 @@ class FootballPredictorEngine:
             yht_arr = np.array(y_ht, dtype=int)
             w_ht = np.exp(np.linspace(-0.90, 0.0, len(Xht_s)))
             sp_ht = int(len(Xht_s) * 0.80)
-            best_l2_ht = _select_best_l2(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht], 3, [15.0, 40.0, 90.0])
+            best_l2_ht, _ = _select_best_l2(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht], 3, [15.0, 40.0, 90.0], n_folds=5)
             ht1_v = SoftmaxLogisticModel(3, l2=best_l2_ht).fit(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht])
             ht2_v = NeuralNetClassifier(3, hidden=16, l2=32.0, activation="tanh", seed=19).fit(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht])
             p_ht_v = 0.55 * ht1_v.predict_proba(Xht_s[sp_ht:]) + 0.45 * ht2_v.predict_proba(Xht_s[sp_ht:])
@@ -1377,15 +1499,21 @@ class FootballPredictorEngine:
             self.corn_reg = RidgeRegressorNP(l2=60.0).fit(Xc_s, yc_arr, w_c)
 
         self.metrics = {
-            "status": "trained_v4",
+            "status": "trained_v5",
             "ensemble_models": 6,
+            "wf_cv_folds": 5,
+            "wf_cv_log_loss_1x2": round(wf_cv_ll_1x2, 4),
             "features_count": int(X.shape[1]),
+            "active_1x2_features": int(np.sum(self.active_mask_1x2)),
+            "dropped_features": dropped_features,
             "total_historical_matches": len(matches),
             "training_samples": n_samples,
-            "validation_samples": len(X_val),
+            "validation_samples": len(X_val_full),
             "val_accuracy_1x2": round(acc_1x2 * 100.0, 1),
             "high_consensus_accuracy_1x2": round(high_conf_acc * 100.0, 1),
             "high_consensus_samples": high_conf_n,
+            "s_tier_val_accuracy": round(s_tier_acc * 100.0, 1),
+            "s_tier_val_samples": s_tier_n,
             "val_log_loss_1x2": round(ll_1x2, 4),
             "val_brier_1x2": round(brier_1x2, 4),
             "val_ece_1x2": round(ece_1x2 * 100.0, 2),
@@ -1399,6 +1527,14 @@ class FootballPredictorEngine:
             "val_ev_roi": round((ev_profit / ev_bets) * 100.0, 1) if ev_bets else 0.0,
             "tuned_l2": {"1x2": best_l2_1x2, "inter": best_l2_inter, "ou25": best_l2_ou, "btts": best_l2_btts},
             "stack_weights_1x2": [round(float(x), 3) for x in self.stack_w_1x2],
+            "regime_weights": {
+                "close": [round(float(x), 3) for x in self.stack_w_close],
+                "favorite": [round(float(x), 3) for x in self.stack_w_fav],
+            },
+            "regime_temps": {
+                "close": round(float(self.temp_close), 3),
+                "favorite": round(float(self.temp_fav), 3),
+            },
             "teams_tracked": len(state.matches_played),
             "espn_teams_tracked": len(self.hub.espn_standings) + len(self.hub.espn_womens_standings),
         }
@@ -1411,8 +1547,12 @@ class FootballPredictorEngine:
         try:
             payload = {
                 "scaler_mean": self.scaler.mean, "scaler_std": self.scaler.std,
+                "sc_1x2_mean": self.scaler_1x2.mean, "sc_1x2_std": self.scaler_1x2.std,
+                "active_mask_1x2": self.active_mask_1x2.astype(np.uint8),
                 "sc_i_mean": self.scaler_inter.mean, "sc_i_std": self.scaler_inter.std,
                 "stack_w_1x2": self.stack_w_1x2,
+                "stack_w_close": self.stack_w_close,
+                "stack_w_fav": self.stack_w_fav,
                 "stack_w_ou": self.stack_w_ou,
                 "stack_w_btts": self.stack_w_btts,
                 "m1_W": self.m1_lr.W, "m1_b": self.m1_lr.b,
@@ -1451,6 +1591,8 @@ class FootballPredictorEngine:
                 json.dump({
                     "n_samples": n_samples,
                     "temp_1x2": self.temp_1x2,
+                    "temp_close": self.temp_close,
+                    "temp_fav": self.temp_fav,
                     "temp_ou": self.temp_ou,
                     "temp_btts": self.temp_btts,
                     "temp_ht": self.temp_ht,
@@ -1461,11 +1603,17 @@ class FootballPredictorEngine:
 
     def _load_weights(self, w: Any, meta: Dict[str, Any]) -> None:
         self.scaler = StandardScalerNP(w["scaler_mean"], w["scaler_std"])
+        self.scaler_1x2 = StandardScalerNP(w["sc_1x2_mean"], w["sc_1x2_std"])
+        self.active_mask_1x2 = w["active_mask_1x2"].astype(bool)
         self.scaler_inter = StandardScalerNP(w["sc_i_mean"], w["sc_i_std"])
         self.stack_w_1x2 = w["stack_w_1x2"]
+        self.stack_w_close = w["stack_w_close"]
+        self.stack_w_fav = w["stack_w_fav"]
         self.stack_w_ou = w["stack_w_ou"]
         self.stack_w_btts = w["stack_w_btts"]
         self.temp_1x2 = float(meta.get("temp_1x2", 1.0))
+        self.temp_close = float(meta.get("temp_close", self.temp_1x2))
+        self.temp_fav = float(meta.get("temp_fav", self.temp_1x2))
         self.temp_ou = float(meta.get("temp_ou", 1.0))
         self.temp_btts = float(meta.get("temp_btts", 1.0))
         self.temp_ht = float(meta.get("temp_ht", 1.0))
@@ -1553,10 +1701,12 @@ class FootballPredictorEngine:
         return None
 
     # -----------------------------------------------------------------------
-    # Analyze a Single Live Match (All 7 Markets + 6-Model Consensus)
+    # Analyze a Single Live Match (All 7 Markets + Regime ML v5 + Sniper Tier)
     # -----------------------------------------------------------------------
 
-    def analyze_match(self, match: Dict[str, Any]) -> Dict[str, Any]:
+    def analyze_match(
+        self, match: Dict[str, Any], odds_movement: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         if not self._ready:
             self.train_or_load()
 
@@ -1622,7 +1772,7 @@ class FootballPredictorEngine:
 
         if has_full_hist:
             data_level = "full_ml"
-            data_badge = "6季大數據 + 6模型ML v4" if has_espn else "6季歷史數據 + 6模型ML v4"
+            data_badge = "6季大數據 + 6模型ML v5" if has_espn else "6季歷史數據 + 6模型ML v5"
             stat_lh = 0.52 * self.state.att_home[h_hist] + 0.48 * self.state.def_away[a_hist]
             stat_la = 0.52 * self.state.att_away[a_hist] + 0.48 * self.state.def_home[h_hist]
             if has_espn:
@@ -1643,14 +1793,16 @@ class FootballPredictorEngine:
         i_idx, j_idx = np.indices(stat_mat.shape)
         sp_o25 = float(np.sum(stat_mat[(i_idx + j_idx) > 2.5]))
 
-        # Run 6-Model Stacking Ensemble + Consensus Check
+        # Run 6-Model Regime-Specialized Stacking Ensemble + Consensus Check
         ml_1x2 = ml_o25 = ml_btts = ml_ht = ml_corn_pred = None
+        is_fav_regime = max(mp_h, mp_a) >= FAV_REGIME_THRESHOLD
+        regime_label = "強弱熱門模型" if is_fav_regime else "焦灼均勢模型"
         consensus_info = {
             "agreement": 2, "total": 2, "spread_pct": 4.0,
             "stable": True, "label": "盤口＋統計模型一致", "penalty": 0.0,
         }
 
-        if has_full_hist and self.scaler is not None and self.m1_lr is not None:
+        if has_full_hist and self.scaler is not None and self.scaler_1x2 is not None and self.m1_lr is not None:
             oh = had["H"] if had else None
             od = had["D"] if had else None
             oa = had["A"] if had else None
@@ -1658,22 +1810,24 @@ class FootballPredictorEngine:
             raw_feats, dc_prior = self.state.build_features(
                 h_hist, a_hist, fd_lg, oh, od, oa, oo_25, ou_25, match.get("kickOffTime")
             )
-            feats = self.scaler.transform(raw_feats.reshape(1, -1))
+            feats_full = self.scaler.transform(raw_feats.reshape(1, -1))
+            feats_1x2 = self.scaler_1x2.transform(raw_feats[self.active_mask_1x2].reshape(1, -1))
             feats_i = self.scaler_inter.transform(_augment_interactions(raw_feats.reshape(1, -1)))
 
-            p_m1 = self.m1_lr.predict_proba(feats)[0]
+            p_m1 = self.m1_lr.predict_proba(feats_1x2)[0]
             p_m2 = self.m2_inter_lr.predict_proba(feats_i)[0]
-            p_m3 = self.m3_deep_mlp.predict_proba(feats)[0]
-            p_m4 = self.m4_wide_mlp.predict_proba(feats)[0]
-            p_m5 = self.m5_gbdt.predict_proba(feats)[0]
+            p_m3 = self.m3_deep_mlp.predict_proba(feats_1x2)[0]
+            p_m4 = self.m4_wide_mlp.predict_proba(feats_1x2)[0]
+            p_m5 = self.m5_gbdt.predict_proba(feats_1x2)[0]
             p_m6 = dc_prior
 
-            w = self.stack_w_1x2
+            w = self.stack_w_fav if is_fav_regime else self.stack_w_close
+            t_use = self.temp_fav if is_fav_regime else self.temp_close
             raw_ens = (
                 w[0] * p_m1 + w[1] * p_m2 + w[2] * p_m3
                 + w[3] * p_m4 + w[4] * p_m5 + w[5] * p_m6
             ).reshape(1, -1)
-            cal_ens = _apply_temperature(raw_ens, self.temp_1x2)[0]
+            cal_ens = _apply_temperature(raw_ens, t_use)[0]
             ml_1x2 = (float(cal_ens[0]), float(cal_ens[1]), float(cal_ens[2]))
 
             top_cls = int(np.argmax(cal_ens))
@@ -1696,27 +1850,27 @@ class FootballPredictorEngine:
 
             wo = self.stack_w_ou
             raw_ou = (
-                wo[0] * self.ou_lr.predict_proba(feats)
-                + wo[1] * self.ou_mlp.predict_proba(feats)
-                + wo[2] * self.ou_gbdt.predict_proba(feats)
+                wo[0] * self.ou_lr.predict_proba(feats_full)
+                + wo[1] * self.ou_mlp.predict_proba(feats_full)
+                + wo[2] * self.ou_gbdt.predict_proba(feats_full)
             )
             ml_o25 = float(_apply_temperature(raw_ou, self.temp_ou)[0, 1])
 
             wb = self.stack_w_btts
             raw_bt = (
-                wb[0] * self.btts_lr.predict_proba(feats)
-                + wb[1] * self.btts_mlp.predict_proba(feats)
-                + wb[2] * self.btts_gbdt.predict_proba(feats)
+                wb[0] * self.btts_lr.predict_proba(feats_full)
+                + wb[1] * self.btts_mlp.predict_proba(feats_full)
+                + wb[2] * self.btts_gbdt.predict_proba(feats_full)
             )
             ml_btts = float(_apply_temperature(raw_bt, self.temp_btts)[0, 1])
 
             if self.ht_lr and self.ht_mlp:
-                raw_ht = 0.55 * self.ht_lr.predict_proba(feats) + 0.45 * self.ht_mlp.predict_proba(feats)
+                raw_ht = 0.55 * self.ht_lr.predict_proba(feats_full) + 0.45 * self.ht_mlp.predict_proba(feats_full)
                 cal_ht = _apply_temperature(raw_ht, self.temp_ht)[0]
                 ml_ht = (float(cal_ht[0]), float(cal_ht[1]), float(cal_ht[2]))
 
             if self.corn_reg and self.state.corner_matches[h_hist] >= 3 and self.state.corner_matches[a_hist] >= 3:
-                ml_corn_pred = float(np.clip(self.corn_reg.predict(feats)[0], 6.5, 14.5))
+                ml_corn_pred = float(np.clip(self.corn_reg.predict(feats_full)[0], 6.5, 14.5))
 
         if data_level == "full_ml" and ml_1x2 is not None:
             final_h = 0.72 * ml_1x2[0] + 0.10 * sp_h + 0.18 * mp_h
@@ -1739,6 +1893,18 @@ class FootballPredictorEngine:
             final_h, final_d, final_a = mp_h, mp_d, mp_a
             final_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
             blend_lh, blend_la = mkt_lh, mkt_la
+
+        # Apply gentle calibrated probability nudge from sharp live odds movement (steam/drift)
+        if odds_movement:
+            had_d = odds_movement.get("had_delta_pct") or {}
+            dh, dd, da = float(had_d.get("H", 0.0)), float(had_d.get("D", 0.0)), float(had_d.get("A", 0.0))
+            if max(abs(dh), abs(dd), abs(da)) >= 3.0:
+                final_h = max(0.02, final_h + float(np.clip(dh / 100.0 * 0.35, -0.025, 0.025)))
+                final_d = max(0.03, final_d + float(np.clip(dd / 100.0 * 0.35, -0.025, 0.025)))
+                final_a = max(0.02, final_a + float(np.clip(da / 100.0 * 0.35, -0.025, 0.025)))
+            hil_d = float(odds_movement.get("hil_delta_over_pct") or 0.0)
+            if abs(hil_d) >= 3.5:
+                final_o25 = final_o25 + float(np.clip(hil_d / 100.0 * 0.30, -0.025, 0.025))
 
         s123 = max(final_h + final_d + final_a, 1e-6)
         final_h, final_d, final_a = final_h / s123, final_d / s123, final_a / s123
@@ -1929,6 +2095,7 @@ class FootballPredictorEngine:
             value_pick = val_pool[0]
 
         confidence = self._compute_confidence(best_pick, data_level, consensus_info)
+        sniper_tier = self._classify_sniper_tier(best_pick, data_level, consensus_info, odds_movement)
         home_profile = self._build_team_profile(
             home_ch, home_en, h_hist, h_espn, match.get("kickOffTime"),
             implied_win_pct=round(final_h * 100.0, 1), implied_xg=round(exp_home_goals, 2)
@@ -1942,7 +2109,7 @@ class FootballPredictorEngine:
         reasons = self._generate_cantonese_reasons(
             home_ch, away_ch, best_pick, final_h, final_d, final_a,
             exp_home_goals, exp_away_goals, exp_corners, btts_prob,
-            home_profile, away_profile, h2h_list, consensus_info
+            home_profile, away_profile, h2h_list, consensus_info, odds_movement, sniper_tier
         )
 
         def _best_in_market(opts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1961,11 +2128,13 @@ class FootballPredictorEngine:
                 "runningResult": match.get("runningResult"),
             },
             "data_coverage": {
-                "level": data_level, "badge": data_badge,
+                "level": data_level, "badge": data_badge, "regime": regime_label,
                 "has_historical_ml": has_full_hist, "has_espn_standings": has_espn,
                 "has_corner_history": stat_corn_mu is not None,
             },
             "consensus": consensus_info,
+            "sniper_tier": sniper_tier,
+            "odds_movement": odds_movement,
             "summary": {
                 "best_pick": best_pick, "safe_pick": safe_pick, "value_pick": value_pick,
                 "confidence_pct": confidence["pct"], "confidence_stars": confidence["stars"],
@@ -2003,7 +2172,12 @@ class FootballPredictorEngine:
     # Smart Parlay Optimizer (Strictly Upcoming, Never Started/Ended!)
     # -----------------------------------------------------------------------
 
-    def build_parlays(self, matches: List[Dict[str, Any]], now_ts: Optional[float] = None) -> Dict[str, Any]:
+    def build_parlays(
+        self,
+        matches: List[Dict[str, Any]],
+        odds_movements: Optional[Dict[str, Dict[str, Any]]] = None,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
         now = time.time() if now_ts is None else now_ts
         upcoming = [
             m for m in matches
@@ -2014,11 +2188,13 @@ class FootballPredictorEngine:
 
         for m in upcoming:
             try:
-                an = self.analyze_match(m)
-                if not an["consensus"]["stable"]:
+                om = odds_movements.get(m["id"]) if odds_movements else None
+                an = self.analyze_match(m, odds_movement=om)
+                if not an["consensus"]["stable"] or an["sniper_tier"]["tier"] == "NO_BET":
                     continue
                 cov = an["data_coverage"]["level"]
-                cov_w = 18.0 if cov == "full_ml" else (6.0 if cov == "espn_stats" else -10.0)
+                tier_bonus = 10.0 if an["sniper_tier"]["tier"] == "S" else 0.0
+                cov_w = (18.0 if cov == "full_ml" else (6.0 if cov == "espn_stats" else -10.0)) + tier_bonus
 
                 all_opts = (
                     an["markets"]["HAD"]["options"]
@@ -2097,6 +2273,88 @@ class FootballPredictorEngine:
                 tickets.append(t3)
 
         return {"total_scanned": len(upcoming), "stable_matches_found": len(analyzed_legs), "parlays": tickets}
+
+    def _classify_sniper_tier(
+        self,
+        best_pick: Optional[Dict[str, Any]],
+        data_level: str,
+        consensus: Dict[str, Any],
+        odds_movement: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Classify match into S-Tier Sniper / A-Tier Pick / NO_BET Skip Guard."""
+        support_steam = False
+        adverse_drift = False
+        if best_pick and odds_movement:
+            mk = best_pick.get("market")
+            had_d = odds_movement.get("had_delta_pct") or {}
+            hil_d = float(odds_movement.get("hil_delta_over_pct") or 0.0)
+            if mk == "HAD":
+                d = float(had_d.get(best_pick.get("code", ""), 0.0))
+                if d >= 3.0:
+                    support_steam = True
+                elif d <= -3.5:
+                    adverse_drift = True
+            elif mk == "HIL" and best_pick.get("main"):
+                side = best_pick.get("side")
+                if (side == "H" and hil_d >= 3.5) or (side == "L" and hil_d <= -3.5):
+                    support_steam = True
+                elif (side == "H" and hil_d <= -3.5) or (side == "L" and hil_d >= 3.5):
+                    adverse_drift = True
+
+        if not best_pick:
+            return {
+                "tier": "NO_BET", "label": "🛑 建議觀望 / 跳過", "short_label": "建議跳過",
+                "reason": "今場暫時未有足夠盤口數據作判斷，建議跳過。",
+                "support_steam": False, "adverse_drift": False,
+            }
+
+        if not consensus.get("stable", True):
+            return {
+                "tier": "NO_BET", "label": "🛑 建議觀望 / 跳過", "short_label": "建議跳過",
+                "reason": f"{consensus.get('label', '模型有分歧')}，6 個模型之間意見唔統一，嚴格建議跳過唔買。",
+                "support_steam": support_steam, "adverse_drift": adverse_drift,
+            }
+
+        if adverse_drift:
+            return {
+                "tier": "NO_BET", "label": "🛑 建議觀望 / 跳過", "short_label": "升水警號",
+                "reason": "心水方向臨場出現明顯升水（資金流出），與模型方向背馳，為保本金建議觀望。",
+                "support_steam": False, "adverse_drift": True,
+            }
+
+        prob = float(best_pick.get("prob") or 0.0)
+        odds_v = float(best_pick.get("odds") or 0.0)
+        ev = float(best_pick.get("ev") or -99.0)
+
+        is_s_tier = (
+            data_level == "full_ml"
+            and consensus.get("agreement", 0) == 6
+            and float(consensus.get("spread_pct", 99.0)) <= 8.0
+            and (
+                (prob >= 66.0 and odds_v >= 1.38 and ev >= -4.0)
+                or (prob >= 60.0 and ev >= 3.0 and support_steam)
+            )
+        )
+        if is_s_tier:
+            steam_txt = "並獲得臨場急跌水資金印證" if support_steam else "模型分歧度極低"
+            return {
+                "tier": "S", "label": "🎯 S 級・狙擊極穩", "short_label": "S 級狙擊",
+                "reason": f"6/6 模型完全一致（誤差 {consensus.get('spread_pct')}%），6 季大數據覆蓋且{steam_txt}，屬最高命中率篩選級別。",
+                "support_steam": support_steam, "adverse_drift": False,
+            }
+
+        if (data_level == "market_model" and prob < 58.0 and ev < 2.0) or (prob < 48.0 and ev < 3.5):
+            return {
+                "tier": "NO_BET", "label": "🛑 建議觀望 / 跳過", "short_label": "建議跳過",
+                "reason": "今場勢均力敵或缺乏足夠歷史戰績支撐，勝率同值搏率未達精選門檻，寧缺勿濫。",
+                "support_steam": support_steam, "adverse_drift": False,
+            }
+
+        return {
+            "tier": "A", "label": "⭐ A 級・精選重心", "short_label": "A 級重心",
+            "reason": "模型共識穩定、勝率與回報平衡，可按平注紀律適量參考。",
+            "support_steam": support_steam, "adverse_drift": False,
+        }
 
     def _compute_confidence(self, best_pick: Optional[Dict[str, Any]], data_level: str, consensus: Dict[str, Any]) -> Dict[str, Any]:
         if not best_pick:
@@ -2193,18 +2451,27 @@ class FootballPredictorEngine:
         exp_hg: float, exp_ag: float, exp_corners: float, btts: float,
         hp: Dict[str, Any], ap: Dict[str, Any], h2h: List[Dict[str, Any]],
         consensus: Dict[str, Any],
+        odds_movement: Optional[Dict[str, Any]] = None,
+        sniper_tier: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         reasons: List[str] = []
         if best_pick:
             ev = best_pick["ev"]
             if ev >= 3.0:
-                reasons.append(f"「{best_pick['selection']}」6 模型深度集成勝率達 {best_pick['prob']}%，現時 {best_pick['odds']} 倍屬正值搏率（+{ev}% EV），而且「{consensus['label']}」。")
+                reasons.append(f"「{best_pick['selection']}」6 模型分層集成勝率達 {best_pick['prob']}%，現時 {best_pick['odds']} 倍屬正值搏率（+{ev}% EV），而且「{consensus['label']}」。")
             elif ev >= -2.5:
                 reasons.append(f"「{best_pick['selection']}」命中率達 {best_pick['prob']}%，對比 {best_pick['odds']} 倍水位合理穩定（{consensus['label']}）。")
             else:
                 reasons.append(f"「{best_pick['selection']}」有 {best_pick['prob']}% 勝出機率，係今場各玩法中風險回報最穩妥嘅選擇。")
 
-        if not consensus.get("stable", True):
+        if sniper_tier and sniper_tier.get("tier") in ("S", "NO_BET"):
+            reasons.append(f"{sniper_tier['label']}：{sniper_tier['reason']}")
+
+        if odds_movement and odds_movement.get("alerts"):
+            for al in odds_movement["alerts"][:2]:
+                reasons.append(al["text"])
+
+        if not consensus.get("stable", True) and (not sniper_tier or sniper_tier.get("tier") != "NO_BET"):
             reasons.append("留意：多個預測模型對今場意見分歧，代表賽事變數較大，建議小注或跳過唔買。")
 
         if hp.get("rest_days") and ap.get("rest_days") and abs(hp["rest_days"] - ap["rest_days"]) >= 3:
@@ -2225,7 +2492,7 @@ class FootballPredictorEngine:
             last = h2h[0]
             reasons.append(f"上次對賽（{last['date']}）：{last['home']} {last['fthg']}-{last['ftag']} {last['away']}。")
 
-        return reasons[:5]
+        return reasons[:6]
 
 
 def _invert_handicap_str(cond: str) -> str:

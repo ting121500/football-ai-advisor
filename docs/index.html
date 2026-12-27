@@ -15,12 +15,13 @@
       <div class="logo-mark">AI</div>
       <div class="brand-wrap">
         <h1 class="brand-title">適可而止，時刻自律</h1>
-        <p class="brand-sub" id="statusLine">正在連線即時賽事同 6 模型深度 ML v4 數據庫...</p>
+        <p class="brand-sub" id="statusLine">正在連線即時賽事同 6 模型分層深度 ML v5 數據庫...</p>
       </div>
     </div>
     <div class="topbar-actions">
       <button class="btn btn-gold desktop-only" id="btnTopPicks" type="button">今日精選重心</button>
       <button class="btn btn-emerald desktop-only" id="btnParlays" type="button">智能過關組合</button>
+      <button class="btn btn-indigo desktop-only" id="btnTracker" type="button">📊 實戰戰績</button>
       <button class="btn btn-secondary" id="btnRefresh" type="button">更新數據</button>
     </div>
   </header>
@@ -52,16 +53,16 @@
       </div>
     </aside>
 
-    <!-- Main Analysis / Top Picks / Parlays Pane -->
+    <!-- Main Analysis / Top Picks / Parlays / Tracker Pane -->
     <section class="content" id="contentPane">
       <div class="loading-box" id="initialLoader">
-        正在以 6 模型深度集成 ML v4 掃描全線未開波賽事，揀選今日最高信心推介...
+        正在以 6 模型分層集成 ML v5 掃描全線未開波賽事，篩選 S 級狙擊與今日重心推介...
       </div>
     </section>
   </main>
 
   <footer class="footer-note">
-    適可而止，時刻自律 · 資料來源：7 大即時盤口、6 季超過 51,000 場真實歷史賽事與即時聯賽積分榜。所有建議均由 6 模型深度機器學習集成與機率校準推算，足球賽果存在變數，請理性參考、量力而為。
+    適可而止，時刻自律 · 資料來源：7 大即時盤口、滾動 6 季超過 51,000 場真實歷史賽事、臨場賠率異動追蹤與官方賽果自動核對。所有建議均由 6 模型分層機器學習集成推算，足球賽果存在變數，請理性參考、量力而為。
   </footer>
 
   <!-- Mobile Bottom Navigation Bar (Visible on Phone/Tablet <= 960px) -->
@@ -77,6 +78,10 @@
     <button class="mnav-btn" data-tab="parlays" type="button">
       <span class="mnav-icon">🎯</span>
       <span class="mnav-label">智能過關</span>
+    </button>
+    <button class="mnav-btn" data-tab="tracker" type="button">
+      <span class="mnav-icon">📊</span>
+      <span class="mnav-label">實戰戰績</span>
     </button>
   </nav>
 

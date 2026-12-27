@@ -14,7 +14,7 @@ const state = {
   selectedLeague: "ALL",
   searchQuery: "",
   selectedMatchId: null,
-  activeView: "top_picks", // "matches" | "top_picks" | "parlays" | "match"
+  activeView: "top_picks", // "matches" | "top_picks" | "parlays" | "tracker" | "match"
   topPicks: [],
   staticSnapshot: null,
   lastLoadedMs: 0,
@@ -32,6 +32,7 @@ const els = {
   btnRefresh: document.getElementById("btnRefresh"),
   btnTopPicks: document.getElementById("btnTopPicks"),
   btnParlays: document.getElementById("btnParlays"),
+  btnTracker: document.getElementById("btnTracker"),
   mobileNav: document.getElementById("mobileNav"),
 };
 
@@ -134,17 +135,37 @@ function esc(str) {
     .replace(/"/g, "&quot;");
 }
 
+function tierBadgeHtml(st) {
+  if (!st || !st.tier) return "";
+  if (st.tier === "S") return `<span class="badge badge-tier-s">${esc(st.label || "🎯 S 級・狙擊極穩")}</span>`;
+  if (st.tier === "NO_BET") return `<span class="badge badge-tier-nobet">${esc(st.label || "🛑 建議觀望 / 跳過")}</span>`;
+  return `<span class="badge badge-tier-a">${esc(st.label || "⭐ A 級・精選重心")}</span>`;
+}
+
+function outcomeCh(o) {
+  if (o === "WIN") return "全贏";
+  if (o === "HALF_WIN") return "贏半";
+  if (o === "PUSH") return "走盤";
+  if (o === "HALF_LOSS") return "輸半";
+  if (o === "LOSE") return "輸";
+  return "待開獎";
+}
+
 function updateStatusBanner() {
   const activeCount = getActiveMatches().length;
   const mInfo = state.modelInfo || {};
   const histCount = mInfo.total_historical_matches || 0;
   const ensCount = mInfo.ensemble_models || 6;
-  const hcAcc = mInfo.high_consensus_accuracy_1x2 ? ` · 高共識驗證 ${mInfo.high_consensus_accuracy_1x2}%` : "";
+  const sAcc = mInfo.s_tier_val_accuracy
+    ? ` · S 級狙擊驗證 ${mInfo.s_tier_val_accuracy}%`
+    : mInfo.high_consensus_accuracy_1x2
+    ? ` · 高共識驗證 ${mInfo.high_consensus_accuracy_1x2}%`
+    : "";
   const updTime = fmtHktTime(state.snapshotFetchedAt);
   const modeTag = IS_LOCAL_API ? "即時連線" : "雲端自動同步";
   const staleMin = state.snapshotFetchedAt ? Math.floor((Date.now() - state.snapshotFetchedAt * 1000) / 60000) : 0;
   const staleNote = !IS_LOCAL_API && staleMin >= 45 ? ` · 提示：數據已過 ${staleMin} 分鐘，已自動隱藏完場賽事` : "";
-  els.statusLine.textContent = `7 玩法${modeTag} · ${activeCount} 場進行中/未開波 · ${ensCount} 模型深度訓練 ${histCount.toLocaleString()} 場${hcAcc}（更新：${updTime}${staleNote}）`;
+  els.statusLine.textContent = `ML v5 ${modeTag} · ${activeCount} 場進行中/未開波 · ${ensCount} 模型訓練 ${histCount.toLocaleString()} 場${sAcc}（更新：${updTime}${staleNote}）`;
 }
 
 async function fetchStaticSnapshot() {
@@ -254,6 +275,8 @@ function renderMatchList() {
       const isSelected = m.id === state.selectedMatchId;
       const isLive = isStartedNow(m, nowMs);
       const liveTag = isLive ? `<span class="live-tag">進行中</span>` : "";
+      const sTag = m.tier === "S" ? `<span class="s-mini-tag">🎯 S 級</span>` : "";
+      const steamTag = m.odds_movement?.has_steam ? `<span class="steam-tag">🔥 急跌水</span>` : "";
       const oddsHtml = had
         ? `
           <div class="mc-odds">
@@ -267,7 +290,7 @@ function renderMatchList() {
         <div class="match-card ${isSelected ? "selected" : ""}" data-id="${esc(m.id)}">
           <div class="mc-meta">
             <div><span class="mc-id">${esc(m.frontEndId)}</span>${esc(m.tournament.name_ch)}</div>
-            <div>${liveTag} ${fmtKickOff(m.kickOffTime)}</div>
+            <div style="display:flex;gap:4px;align-items:center">${sTag}${steamTag}${liveTag}<span>${fmtKickOff(m.kickOffTime)}</span></div>
           </div>
           <div class="mc-teams">
             <span>${esc(m.homeTeam.name_ch)}</span>
@@ -321,18 +344,28 @@ async function showTopPicks() {
       <div class="section-heading">
         <div>
           <h2>今日精選高信心重心（現存 ${upcomingCount} 場未開波）</h2>
-          <p>由 6 季超過 51,000 場大數據訓練嘅 6 模型深度集成交叉驗證，嚴格過濾已開波／已完場賽事，優先揀出模型高度一致、正值搏率（+EV）嘅未開波場次。</p>
+          <p>由 6 模型分層集成 ML v5 嚴格篩選：優先置頂「🎯 S 級・狙擊極穩」場次，並自動剔除模型分歧或異常升水嘅「🛑 建議跳過」場次。</p>
         </div>
-        <button class="btn btn-emerald desktop-only" id="inlineParlayBtn" type="button">睇智能過關組合 →</button>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-indigo desktop-only" id="inlineTrackerBtn" type="button">📊 睇實戰戰績</button>
+          <button class="btn btn-emerald desktop-only" id="inlineParlayBtn" type="button">睇智能過關組合 →</button>
+        </div>
       </div>
       <div class="top-picks-grid">
         ${freshPicks
-          .map(
-            (p) => `
-          <div class="tp-card" data-id="${esc(p.match_id)}">
+          .map((p) => {
+            const tierCls = p.sniper_tier?.tier === "S" ? "tier-s" : "";
+            const steamAlert = p.odds_movement?.alerts?.[0]?.text || "";
+            return `
+          <div class="tp-card ${tierCls}" data-id="${esc(p.match_id)}">
             <div class="tp-top">
               <span><strong style="color:var(--gold)">${esc(p.frontEndId)}</strong> · ${esc(p.tournament.name_ch)}</span>
               <span>${fmtKickOff(p.kickOffTime)}</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              ${tierBadgeHtml(p.sniper_tier)}
+              ${p.odds_movement?.has_steam ? `<span class="steam-tag">🔥 急跌水</span>` : ""}
+              ${p.odds_movement?.has_drift ? `<span class="drift-tag">⚠️ 升水異動</span>` : ""}
             </div>
             <div class="tp-match">${esc(p.homeTeam.name_ch)} vs ${esc(p.awayTeam.name_ch)}</div>
             <div class="tp-verdict">
@@ -349,15 +382,17 @@ async function showTopPicks() {
               <span style="color:#fbbf24">${starsHtml(p.confidence_stars)} ${p.confidence_label} (${p.confidence_pct}%)</span>
               <span class="badge ${p.consensus?.stable ? "badge-green" : "badge-warn"}">${esc(p.consensus?.label || p.data_badge)}</span>
             </div>
+            ${steamAlert ? `<div style="font-size:12px;color:#fb923c">${esc(steamAlert)}</div>` : ""}
             <div class="tp-reason">${esc(p.top_reason)}</div>
           </div>
-        `
-          )
+        `;
+          })
           .join("")}
       </div>
     `;
 
     document.getElementById("inlineParlayBtn")?.addEventListener("click", showParlays);
+    document.getElementById("inlineTrackerBtn")?.addEventListener("click", showTracker);
     els.contentPane.querySelectorAll(".tp-card").forEach((el) => {
       el.addEventListener("click", () => selectMatch(el.dataset.id));
     });
@@ -471,6 +506,169 @@ async function showParlays() {
   }
 }
 
+async function showTracker() {
+  state.activeView = "tracker";
+  state.selectedMatchId = null;
+  setMobilePane("tracker");
+  renderMatchList();
+  els.contentPane.innerHTML = `<div class="loading-box">正在讀取實戰核對戰績帳本與官方賽果紀錄...</div>`;
+
+  try {
+    let tr;
+    if (IS_LOCAL_API) {
+      const res = await fetch("/api/tracker");
+      tr = await res.json();
+    } else {
+      if (!state.staticSnapshot) await fetchStaticSnapshot();
+      tr = state.staticSnapshot.tracker || {
+        total_tracked: 0, settled_count: 0, pending_count: 0,
+        wins: 0, pushes: 0, losses: 0, hit_rate: null,
+        s_tier_hit_rate: null, s_tier_settled: 0,
+        total_profit: 0, roi_pct: null, recent_10_outcomes: [],
+        by_market: [], records: [],
+      };
+    }
+
+    const mInfo = state.modelInfo || {};
+    const profitColor = tr.total_profit > 0 ? "#34d399" : tr.total_profit < 0 ? "#fb7185" : "var(--text)";
+    const profitSign = tr.total_profit > 0 ? "+" : "";
+    const roiStr = tr.roi_pct !== null && tr.roi_pct !== undefined ? `${tr.roi_pct > 0 ? "+" : ""}${tr.roi_pct}%` : "等待開獎";
+    const hitStr = tr.hit_rate !== null && tr.hit_rate !== undefined ? `${tr.hit_rate}%` : "等待開獎";
+    const sHitStr = tr.s_tier_hit_rate !== null && tr.s_tier_hit_rate !== undefined
+      ? `${tr.s_tier_hit_rate}% (${tr.s_tier_settled}場)`
+      : "等待開獎";
+
+    const formStripHtml = (tr.recent_10_outcomes || []).length
+      ? tr.recent_10_outcomes.map((o) => `<span class="outcome-pill o-${esc(o)}">${outcomeCh(o)}</span>`).join("")
+      : `<span style="font-size:12.5px;color:var(--text-muted)">首批開波前鎖定嘅心水將於完場後自動核對官方賽果並即時更新。</span>`;
+
+    const marketTableHtml = (tr.by_market || []).length
+      ? `<div class="card">
+          <div class="card-title">各玩法實戰命中統計</div>
+          <div class="table-scroll">
+            <table class="market-table">
+              <thead><tr><th>玩法</th><th>贏 / 走 / 輸</th><th>命中率</th><th>平注盈虧 (單位)</th></tr></thead>
+              <tbody>
+                ${tr.by_market
+                  .map(
+                    (mk) => `<tr>
+                      <td><strong>${esc(mk.market)}</strong></td>
+                      <td>${mk.wins} 贏 / ${mk.pushes} 走 / ${mk.losses} 輸</td>
+                      <td><strong>${mk.hit_rate !== null ? `${mk.hit_rate}%` : "-"}</strong></td>
+                      <td class="${mk.profit >= 0 ? "ev-pos" : "ev-neg"}">${mk.profit > 0 ? "+" : ""}${mk.profit}</td>
+                    </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>`
+      : "";
+
+    const recordsHtml = (tr.records || []).length
+      ? tr.records
+          .map((r) => {
+            const stKey = r.status === "settled" ? r.outcome : "PENDING";
+            const profTxt = r.profit !== null && r.profit !== undefined
+              ? `${r.profit > 0 ? "+" : ""}${r.profit}`
+              : "-";
+            const profCls = r.profit > 0 ? "ev-pos" : r.profit < 0 ? "ev-neg" : "";
+            const tierTag = r.tier === "S"
+              ? `<span class="s-mini-tag">🎯 S 級</span>`
+              : `<span class="badge badge-neutral" style="padding:1px 6px;font-size:10.5px">⭐ A 級</span>`;
+            return `<tr>
+              <td><strong style="color:var(--gold)">${esc(r.frontEndId)}</strong><br><small style="color:var(--text-muted)">${fmtKickOff(r.kickOffTime)}</small></td>
+              <td>${esc(r.home_ch)} vs ${esc(r.away_ch)}<br><small style="color:var(--text-muted)">${esc(r.tournament)}</small></td>
+              <td>${tierTag}</td>
+              <td><strong>${esc(r.selection)}</strong><br><small style="color:var(--gold)">@ ${r.odds} (${esc(r.market_ch)})</small></td>
+              <td><strong>${r.ft_score ? esc(r.ft_score) : "未完場"}</strong>${r.corners !== null && r.corners !== undefined ? `<br><small style="color:var(--text-muted)">角球 ${r.corners}</small>` : ""}</td>
+              <td><span class="outcome-pill o-${esc(stKey)}">${outcomeCh(r.outcome)}</span> <span class="${profCls}" style="margin-left:4px;font-weight:700">${profTxt}</span></td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:18px">暫未有鎖定紀錄，雲端排程將於下次同步自動鎖定今日未開波精選心水。</td></tr>`;
+
+    els.contentPane.innerHTML = `
+      <div class="section-heading">
+        <div>
+          <h2>📊 AI 實戰戰績追蹤（官方賽果自動核對）</h2>
+          <p>每場推介均喺開波前自動鎖定寫入公開帳本（唔會事後改盤），完場後系統自動讀取官方全場／半場比數及角球總數結算真戰績。</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>真實賽果累計表現（共追蹤 ${tr.total_tracked} 場）</span>
+          <span class="badge badge-blue">已結算 ${tr.settled_count} 場 · 待開獎 ${tr.pending_count} 場</span>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi-item">
+            <div class="kpi-label">實戰總命中率</div>
+            <div class="kpi-val" style="color:#34d399">${hitStr}</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">🎯 S 級狙擊命中率</div>
+            <div class="kpi-val" style="color:#fbbf24">${sHitStr}</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">模擬平注淨盈虧</div>
+            <div class="kpi-val" style="color:${profitColor}">${profitSign}${tr.total_profit} 單位</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">實戰回報率 (ROI)</div>
+            <div class="kpi-val" style="color:${profitColor}">${roiStr}</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">戰績明細</div>
+            <div class="kpi-val" style="font-size:13.5px">${tr.wins} 贏 · ${tr.pushes} 走 · ${tr.losses} 輸</div>
+          </div>
+        </div>
+        <div style="margin-top:12px;font-size:12px;color:var(--text-muted)">近 10 場結算走勢（左舊右新）：</div>
+        <div class="tracker-form-strip">${formStripHtml}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>ML v5 嚴格樣本外歷史驗證基準（${(mInfo.validation_samples || 0).toLocaleString()} 場未見賽事）</span>
+          <span class="badge badge-green">5-Fold 時間序列驗證</span>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi-item">
+            <div class="kpi-label">🎯 S 級狙擊樣本外命中率</div>
+            <div class="kpi-val" style="color:#fbbf24">${mInfo.s_tier_val_accuracy ?? "-"}% <small style="font-size:11px;color:var(--text-muted)">(${mInfo.s_tier_val_samples ?? 0}場)</small></div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">高共識樣本外命中率</div>
+            <div class="kpi-val" style="color:#34d399">${mInfo.high_consensus_accuracy_1x2 ?? "-"}%</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">機率校準誤差 (ECE)</div>
+            <div class="kpi-val" style="color:var(--blue)">${mInfo.val_ece_1x2 ?? "-"}%</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">正 EV 模擬平注 ROI</div>
+            <div class="kpi-val" style="color:#34d399">${mInfo.val_ev_roi > 0 ? "+" : ""}${mInfo.val_ev_roi ?? "-"}%</div>
+          </div>
+        </div>
+      </div>
+
+      ${marketTableHtml}
+
+      <div class="card">
+        <div class="card-title"><span>最近鎖定心水與結算紀錄</span><span style="font-size:12px;color:var(--text-muted)">開波前鎖定 · 每 15 分鐘自動核對</span></div>
+        <div class="table-scroll">
+          <table class="market-table">
+            <thead><tr><th>編號 / 開波</th><th>賽事</th><th>級別</th><th>鎖定推介</th><th>官方賽果</th><th>結果 / 盈虧</th></tr></thead>
+            <tbody>${recordsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  } catch (err) {
+    els.contentPane.innerHTML = `<div class="loading-box">載入實戰戰績失敗：${esc(err.message)}</div>`;
+  }
+}
+
 async function selectMatch(matchId) {
   state.activeView = "match";
   state.selectedMatchId = matchId;
@@ -501,7 +699,47 @@ function renderMatchAnalysis(d) {
   const p = d.probabilities;
   const bp = s.best_pick;
   const cons = d.consensus || {};
+  const st = d.sniper_tier || {};
+  const om = d.odds_movement || null;
   const isLiveNow = isStartedNow(m);
+  const heroTierCls = st.tier === "S" ? "tier-s" : st.tier === "NO_BET" ? "tier-nobet" : "";
+
+  const renderOddsMoveCard = () => {
+    if (!om || !om.had_changes || !Object.keys(om.had_changes).length) return "";
+    const sides = [
+      { k: "H", lbl: `主勝 (${m.homeTeam.name_ch})` },
+      { k: "D", lbl: "和局" },
+      { k: "A", lbl: `客勝 (${m.awayTeam.name_ch})` },
+    ];
+    const boxes = sides
+      .map(({ k, lbl }) => {
+        const ch = om.had_changes[k];
+        if (!ch) return "";
+        const dp = Number(ch.delta_prob_pct || 0);
+        const cls = dp >= 1.5 ? "om-delta-up" : dp <= -1.5 ? "om-delta-dn" : "om-delta-flat";
+        const arrow = dp >= 3.0 ? "🔥 跌水 " : dp <= -3.5 ? "⚠️ 升水 " : "";
+        return `<div class="om-box">
+          <div style="font-size:11px;color:var(--text-muted)">${esc(lbl)}</div>
+          <div class="om-val">${ch.open} → ${ch.now}</div>
+          <div class="${cls}">${arrow}${dp > 0 ? "+" : ""}${dp.toFixed(1)}%</div>
+        </div>`;
+      })
+      .join("");
+    const alertsHtml = (om.alerts || []).length
+      ? `<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px">${om.alerts
+          .map((a) => `<div style="font-size:12.5px;color:${a.type === "steam" ? "#fb923c" : "#fb7185"}">${esc(a.text)}</div>`)
+          .join("")}</div>`
+      : `<div style="font-size:12px;color:var(--text-muted)">目前初盤與現盤水位平穩，暫無大額急跌水異動（已追蹤更新 ${om.updates || 1} 次）。</div>`;
+
+    return `<div class="card">
+      <div class="card-title">
+        <span>📈 臨場賠率異動追蹤（初盤 vs 現盤）</span>
+        ${om.has_steam ? `<span class="steam-tag">🔥 偵測到資金跌水</span>` : om.has_drift ? `<span class="drift-tag">⚠️ 偵測到升水異動</span>` : `<span class="badge badge-neutral">水位平穩</span>`}
+      </div>
+      <div class="odds-move-grid">${boxes}</div>
+      ${alertsHtml}
+    </div>`;
+  };
 
   const buildRows = (opts, bestObj, showMain = false) =>
     (opts || [])
@@ -665,16 +903,23 @@ function renderMatchAnalysis(d) {
         <div class="match-sub-en">${esc(m.homeTeam.name_en)} vs ${esc(m.awayTeam.name_en)}</div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${tierBadgeHtml(st)}
         <span class="badge ${cons.stable ? "badge-green" : "badge-warn"}">${esc(cons.label || "模型共識")}</span>
-        <span class="badge badge-blue">${esc(d.data_coverage.badge)}</span>
+        <span class="badge badge-blue">${esc(d.data_coverage.badge)}${d.data_coverage.regime ? ` · ${esc(d.data_coverage.regime)}` : ""}</span>
       </div>
     </div>
 
+    ${
+      st.tier === "NO_BET"
+        ? `<div class="nobet-banner"><strong>🛑 紀律提示（建議觀望 / 跳過）：</strong>${esc(st.reason || "今場變數較大，建議跳過唔買，保留本金。")}</div>`
+        : ""
+    }
+
     <!-- Primary Recommendation Banner -->
-    <div class="hero-pick-card">
+    <div class="hero-pick-card ${heroTierCls}">
       <div class="hero-pick-top">
         <div>
-          <div class="hero-tag">AI 6 模型深度集成首選 · ${bp ? esc(bp.market_ch) : "綜合分析"}</div>
+          <div class="hero-tag">${st.tier === "S" ? "🎯 S 級狙擊首選" : st.tier === "NO_BET" ? "僅供參考（未達精選門檻）" : "AI 6 模型分層集成首選"} · ${bp ? esc(bp.market_ch) : "綜合分析"}</div>
           <div class="hero-main-selection">${bp ? esc(bp.selection) : "暫無合適盤口"}</div>
           <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <span class="badge badge-gold">${starsHtml(s.confidence_stars)} ${esc(s.confidence_label)} (${s.confidence_pct}%)</span>
@@ -723,6 +968,8 @@ function renderMatchAnalysis(d) {
         ${(s.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("")}
       </ul>
     </div>
+
+    ${renderOddsMoveCard()}
 
     <!-- Probability & Expected Goals / Corners -->
     <div class="card">
@@ -838,6 +1085,8 @@ els.btnRefresh.addEventListener("click", async () => {
     await selectMatch(state.selectedMatchId);
   } else if (state.activeView === "parlays") {
     await showParlays();
+  } else if (state.activeView === "tracker") {
+    await showTracker();
   } else if (state.activeView === "top_picks") {
     await showTopPicks();
   }
@@ -845,6 +1094,7 @@ els.btnRefresh.addEventListener("click", async () => {
 
 els.btnTopPicks.addEventListener("click", showTopPicks);
 els.btnParlays.addEventListener("click", showParlays);
+els.btnTracker?.addEventListener("click", showTracker);
 
 if (els.mobileNav) {
   els.mobileNav.querySelectorAll(".mnav-btn").forEach((btn) => {
@@ -857,6 +1107,8 @@ if (els.mobileNav) {
         showTopPicks();
       } else if (tab === "parlays") {
         showParlays();
+      } else if (tab === "tracker") {
+        showTracker();
       }
     });
   });
@@ -868,6 +1120,7 @@ document.addEventListener("visibilitychange", async () => {
     await fetchMatches(false);
     if (state.activeView === "top_picks") await showTopPicks();
     else if (state.activeView === "parlays") await showParlays();
+    else if (state.activeView === "tracker") await showTracker();
   }
 });
 

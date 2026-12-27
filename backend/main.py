@@ -1,7 +1,7 @@
 """
-FastAPI Backend for 適可而止，時刻自律 (Football AI Advisor v4)
-Serves live HKJC fixtures (7 markets, ended matches filtered out), 6-Model v4 ML analysis,
-top picks, smart parlays, and static web frontend.
+FastAPI Backend for 適可而止，時刻自律 (Football AI Advisor v5)
+Serves live HKJC fixtures (7 markets, ended matches filtered out), 6-Model v5 Regime ML analysis,
+Sniper Tier filtering, live odds movement tracking, automated live result tracker, and static frontend.
 """
 
 from __future__ import annotations
@@ -20,11 +20,14 @@ from fastapi.staticfiles import StaticFiles
 
 from .data_fetcher import data_hub, is_match_ended, is_match_started
 from .predictor import FootballPredictorEngine
+from .tracker import OddsMovementTracker, PredictionTracker
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
 predictor = FootballPredictorEngine(data_hub)
+odds_tracker = OddsMovementTracker()
+pred_tracker = PredictionTracker()
 
 
 @asynccontextmanager
@@ -36,7 +39,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="適可而止，時刻自律",
-    version="4.0.0",
+    version="5.0.0",
     lifespan=lifespan,
 )
 
@@ -61,7 +64,7 @@ async def health() -> Dict[str, Any]:
     res = await data_hub.get_hkjc_matches(force=False)
     return {
         "status": "ok",
-        "version": "4.0.0",
+        "version": "5.0.0",
         "hkjc_source": res["source"],
         "hkjc_matches": len(res["matches"]),
         "hkjc_error": res["error"],
@@ -80,6 +83,16 @@ async def list_matches(
     all_matches = data_hub.filter_active_matches(res["matches"])
     if refresh and all_matches:
         await data_hub.hydrate_espn_forms_for_matches(all_matches)
+    movements = odds_tracker.update_and_analyze(all_matches)
+    for m in all_matches:
+        om = movements.get(m["id"])
+        if om:
+            m["odds_movement"] = {
+                "has_steam": om["has_steam"],
+                "has_drift": om["has_drift"],
+                "steam_side": om["steam_side"],
+                "steam_delta_pct": om["steam_delta_pct"],
+            }
 
     league_counts: Dict[str, Dict[str, Any]] = {}
     for m in all_matches:
@@ -142,17 +155,20 @@ async def analyze_match(match_id: str) -> Dict[str, Any]:
     if not target:
         raise HTTPException(status_code=404, detail="呢場賽事已經完場或搵唔到，請先更新賽事清單。")
 
-    return await asyncio.to_thread(predictor.analyze_match, target)
+    movements = odds_tracker.update_and_analyze(active)
+    return await asyncio.to_thread(predictor.analyze_match, target, movements.get(target["id"]))
 
 
 @app.get("/api/top-picks")
 async def top_picks(limit: int = Query(8, ge=1, le=20)) -> Dict[str, Any]:
-    """Scan strictly upcoming (not started, not ended) matches for highest-confidence picks."""
+    """Scan strictly upcoming (not started, not ended) matches for highest-confidence Sniper/A-Tier picks."""
     await data_hub.ensure_initialized()
     res = await data_hub.get_hkjc_matches(force=False)
     now = time.time()
+    active = data_hub.filter_active_matches(res["matches"], now_ts=now)
+    movements = odds_tracker.update_and_analyze(active, now_ts=now)
     matches = [
-        m for m in data_hub.filter_active_matches(res["matches"], now_ts=now)
+        m for m in active
         if not is_match_ended(m.get("status"), m.get("kickOffTime"), now_ts=now)
         and not is_match_started(m.get("kickOffTime"), m.get("status"), bool(m.get("inplay")), now_ts=now)
     ]
@@ -161,19 +177,25 @@ async def top_picks(limit: int = Query(8, ge=1, le=20)) -> Dict[str, Any]:
         scored = []
         for m in matches:
             try:
-                an = predictor.analyze_match(m)
+                om = movements.get(m["id"])
+                an = predictor.analyze_match(m, odds_movement=om)
                 bp = an["summary"]["best_pick"]
                 if not bp:
                     continue
+                st = an["sniper_tier"]
+                tier_bonus = 28.0 if st["tier"] == "S" else (-32.0 if st["tier"] == "NO_BET" else 0.0)
                 cov_bonus = 10.0 if an["data_coverage"]["level"] == "full_ml" else (
                     4.0 if an["data_coverage"]["level"] == "espn_stats" else 0.0
                 )
                 cons_bonus = 6.0 if an["consensus"]["stable"] else -12.0
+                steam_bonus = 5.0 if st.get("support_steam") else 0.0
                 rank_score = (
                     an["summary"]["confidence_pct"] * 1.15
                     + max(min(bp["ev"], 15.0), -8.0) * 1.8
                     + cov_bonus
                     + cons_bonus
+                    + tier_bonus
+                    + steam_bonus
                 )
                 scored.append({
                     "rank_score": round(rank_score, 2),
@@ -187,6 +209,12 @@ async def top_picks(limit: int = Query(8, ge=1, le=20)) -> Dict[str, Any]:
                     "awayTeam": m["awayTeam"],
                     "data_badge": an["data_coverage"]["badge"],
                     "consensus": an["consensus"],
+                    "sniper_tier": st,
+                    "odds_movement": {
+                        "has_steam": bool(om and om["has_steam"]),
+                        "has_drift": bool(om and om["has_drift"]),
+                        "alerts": (om or {}).get("alerts", [])[:1],
+                    },
                     "confidence_pct": an["summary"]["confidence_pct"],
                     "confidence_stars": an["summary"]["confidence_stars"],
                     "confidence_label": an["summary"]["confidence_label"],
@@ -196,7 +224,9 @@ async def top_picks(limit: int = Query(8, ge=1, le=20)) -> Dict[str, Any]:
             except Exception:
                 continue
         scored.sort(key=lambda x: x["rank_score"], reverse=True)
-        return scored[:limit]
+        # Prefer S and A tier picks over NO_BET matches
+        qualified = [x for x in scored if x["sniper_tier"]["tier"] != "NO_BET"]
+        return (qualified if len(qualified) >= min(limit, 3) else scored)[:limit]
 
     picks = await asyncio.to_thread(_compute_all)
     return {
@@ -212,7 +242,15 @@ async def get_parlays() -> Dict[str, Any]:
     await data_hub.ensure_initialized()
     res = await data_hub.get_hkjc_matches(force=False)
     active = data_hub.filter_active_matches(res["matches"])
-    return await asyncio.to_thread(predictor.build_parlays, active)
+    movements = odds_tracker.update_and_analyze(active)
+    return await asyncio.to_thread(predictor.build_parlays, active, movements)
+
+
+@app.get("/api/tracker")
+async def get_tracker() -> Dict[str, Any]:
+    """Return live verified prediction performance ledger."""
+    pred_tracker.load()
+    return pred_tracker.build_summary()
 
 
 if __name__ == "__main__":
