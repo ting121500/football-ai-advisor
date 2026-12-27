@@ -188,6 +188,32 @@ def build_bucket_table(
     return rows
 
 
+def build_calibration_bins(
+    probs: np.ndarray, hits: np.ndarray
+) -> List[Dict[str, Any]]:
+    """Fine-grained calibration bins (avg predicted prob vs actual win rate) for Reliability Diagram."""
+    ranges = [
+        ("40-50%", 0.40, 0.50),
+        ("50-55%", 0.50, 0.55),
+        ("55-60%", 0.55, 0.60),
+        ("60-65%", 0.60, 0.65),
+        ("65-70%", 0.65, 0.70),
+        ("70%+", 0.70, 1.01),
+    ]
+    out: List[Dict[str, Any]] = []
+    for label, lo, hi in ranges:
+        mask = (probs >= lo) & (probs < hi)
+        cnt = int(np.sum(mask))
+        if cnt > 0:
+            out.append({
+                "bucket": label,
+                "samples": cnt,
+                "avg_pred": round(float(np.mean(probs[mask])) * 100.0, 1),
+                "hit_rate": round(float(np.mean(hits[mask])) * 100.0, 1),
+            })
+    return out
+
+
 def build_selectivity_curve(
     probs: np.ndarray, hits: np.ndarray, profits: Optional[np.ndarray] = None
 ) -> List[Dict[str, Any]]:
@@ -399,6 +425,7 @@ def run_multi_market_backtest(
             "overall_hit_rate": round(float(np.mean(h_test)) * 100.0, 1),
             "overall_roi_pct": round(float(np.mean(prof_test)) * 100.0, 1) if prof_test is not None else None,
             "buckets": buckets,
+            "calibration_bins": build_calibration_bins(p_test, h_test),
             "selectivity_curve": curve,
             "allow_in_top_picks": allow_top,
             "s_tier_min_prob": round(s_min * 100.0, 1),

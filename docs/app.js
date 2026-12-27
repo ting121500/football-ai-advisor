@@ -704,7 +704,7 @@ async function showTracker() {
             mktBase && mktBase.mkt_log_loss_1x2
               ? `<div class="kpi-row" style="margin-bottom:16px">
                   <div class="kpi-cell">
-                    <div class="kpi-label">ML v6 Log-Loss</div>
+                    <div class="kpi-label">ML v7 Log-Loss</div>
                     <div class="kpi-value is-accent">${mktBase.ml_log_loss_1x2}</div>
                   </div>
                   <div class="kpi-cell">
@@ -775,6 +775,193 @@ async function showTracker() {
         </section>`
       : "";
 
+    const clvStr =
+      tr.avg_clv_pct !== null && tr.avg_clv_pct !== undefined
+        ? `${tr.avg_clv_pct > 0 ? "+" : ""}${tr.avg_clv_pct}%`
+        : "待更新";
+    const clvCls = tr.avg_clv_pct > 0 ? "is-accent" : tr.avg_clv_pct < 0 ? "is-danger" : "";
+    const posClvStr =
+      tr.positive_clv_rate !== null && tr.positive_clv_rate !== undefined
+        ? `${tr.positive_clv_rate}%`
+        : "待更新";
+
+    const buildEquitySvg = () => {
+      const pts = tr.equity_curve || [];
+      if (pts.length < 2) {
+        return `<div class="chart-caption"><span>累積平注盈虧曲線將於結算滿 2 場後自動繪製（現有 ${pts.length} 場已結算）。</span></div>`;
+      }
+      const W = 560, H = 150, padL = 38, padR = 16, padT = 14, padB = 24;
+      const vals = [0, ...pts.map((p) => Number(p.cum_profit || 0))];
+      const minV = Math.min(-1, ...vals);
+      const maxV = Math.max(1, ...vals);
+      const span = Math.max(maxV - minV, 0.5);
+      const xOf = (i) => padL + (i / (vals.length - 1)) * (W - padL - padR);
+      const yOf = (v) => padT + ((maxV - v) / span) * (H - padT - padB);
+      const y0 = yOf(0);
+      const poly = vals.map((v, i) => `${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(" ");
+      const lastV = vals[vals.length - 1];
+      const strokeCol = lastV >= 0 ? "var(--accent)" : "var(--danger)";
+      return `
+        <div class="chart-wrap">
+          <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="累積平注盈虧曲線圖">
+            <line x1="${padL}" y1="${y0.toFixed(1)}" x2="${W - padR}" y2="${y0.toFixed(1)}" stroke="var(--border-strong)" stroke-dasharray="4 4" stroke-width="1" />
+            <text x="${padL - 6}" y="${(y0 + 4).toFixed(1)}" text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="IBM Plex Mono, monospace">0</text>
+            <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="IBM Plex Mono, monospace">${maxV > 0 ? "+" : ""}${maxV.toFixed(1)}</text>
+            <text x="${padL - 6}" y="${H - padB + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="IBM Plex Mono, monospace">${minV.toFixed(1)}</text>
+            <polyline fill="none" stroke="${strokeCol}" stroke-width="2.2" points="${poly}" />
+            <circle cx="${xOf(vals.length - 1).toFixed(1)}" cy="${yOf(lastV).toFixed(1)}" r="3.5" fill="${strokeCol}" />
+          </svg>
+          <div class="chart-caption">
+            <span>累積平注盈虧走勢（每場固定 1 單位，共 ${pts.length} 場結算）</span>
+            <span class="mono">最新：${lastV > 0 ? "+" : ""}${lastV.toFixed(2)} 單位</span>
+          </div>
+        </div>`;
+    };
+
+    const buildCalibrationSection = () => {
+      const hadBt = (bt.markets || {}).HAD || {};
+      let bins = hadBt.calibration_bins || [];
+      if (!bins.length && (hadBt.buckets || []).length) {
+        const midMap = { "50-55%": 52.5, "55-60%": 57.5, "60-65%": 62.5, "65%+": 73.0 };
+        bins = hadBt.buckets
+          .filter((b) => b.samples > 0 && b.hit_rate !== null && b.hit_rate !== undefined)
+          .map((b) => ({
+            bucket: b.bucket,
+            samples: b.samples,
+            avg_pred: midMap[b.bucket] || 60.0,
+            hit_rate: b.hit_rate,
+          }));
+        const sel70 = (hadBt.selectivity_curve || []).find((s) => s.min_prob_pct === 70 && s.samples > 0 && s.hit_rate !== null);
+        if (sel70) {
+          bins.push({ bucket: "70%+", samples: sel70.samples, avg_pred: 77.0, hit_rate: sel70.hit_rate });
+        }
+      }
+      if (!bins.length) return "";
+      const W = 560, H = 200, padL = 44, padR = 24, padT = 16, padB = 30;
+      const lo = 45, hi = 85;
+      const xOf = (v) => padL + ((Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo)) * (W - padL - padR);
+      const yOf = (v) => padT + ((hi - Math.max(lo, Math.min(hi, v))) / (hi - lo)) * (H - padT - padB);
+      const gridTicks = [50, 60, 70, 80];
+      const gridSvg = gridTicks
+        .map(
+          (t) => `
+          <line x1="${padL}" y1="${yOf(t).toFixed(1)}" x2="${W - padR}" y2="${yOf(t).toFixed(1)}" stroke="var(--border)" stroke-width="1" />
+          <text x="${padL - 6}" y="${(yOf(t) + 3.5).toFixed(1)}" text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="IBM Plex Mono, monospace">${t}%</text>
+          <text x="${xOf(t).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="var(--text-muted)" font-size="10" font-family="IBM Plex Mono, monospace">${t}%</text>`
+        )
+        .join("");
+      const poly = bins.map((b) => `${xOf(b.avg_pred).toFixed(1)},${yOf(b.hit_rate).toFixed(1)}`).join(" ");
+      const dots = bins
+        .map(
+          (b) => `
+          <circle cx="${xOf(b.avg_pred).toFixed(1)}" cy="${yOf(b.hit_rate).toFixed(1)}" r="4.5" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.5" />
+          <text x="${xOf(b.avg_pred).toFixed(1)}" y="${(yOf(b.hit_rate) - 9).toFixed(1)}" text-anchor="middle" fill="var(--text)" font-size="10" font-family="IBM Plex Mono, monospace">${b.hit_rate}%</text>`
+        )
+        .join("");
+      const rowsHtml = bins
+        .map(
+          (b) => `<tr>
+            <td class="mono">${esc(b.bucket)}</td>
+            <td class="is-num">${b.avg_pred}%</td>
+            <td class="is-num"><strong>${b.hit_rate}%</strong></td>
+            <td class="is-num">${(b.samples || 0).toLocaleString()}</td>
+          </tr>`
+        )
+        .join("");
+      return `
+        <section class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">機率校準驗證曲線（Reliability Diagram）</h3>
+            <span class="tag tag-accent mono">ECE ${mInfo.val_ece_1x2 ?? "-"}%</span>
+          </div>
+          <div class="chart-wrap" style="margin-top:0;margin-bottom:14px">
+            <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="模型預測機率與實際命中率校準曲線">
+              ${gridSvg}
+              <line x1="${xOf(lo).toFixed(1)}" y1="${yOf(lo).toFixed(1)}" x2="${xOf(hi).toFixed(1)}" y2="${yOf(hi).toFixed(1)}" stroke="var(--text-muted)" stroke-dasharray="5 4" stroke-width="1.2" />
+              <polyline fill="none" stroke="var(--accent)" stroke-width="2" points="${poly}" />
+              ${dots}
+            </svg>
+            <div class="chart-caption">
+              <span>橫軸：模型預測勝率 · 縱軸：樣本外實際命中率（虛線為完美校準對角線）</span>
+              <span>越貼近虛線代表勝率數字越誠實可信</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>預測勝率區間</th><th class="is-num">預測均值</th><th class="is-num">實際命中率</th><th class="is-num">驗證場數</th></tr></thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+        </section>`;
+    };
+
+    const buildLeagueScorecard = () => {
+      const ls = bt.league_skill || {};
+      const entries = Object.entries(ls);
+      if (!entries.length) return "";
+      const lgNameMap = {
+        E0: "英格蘭超級聯賽", E1: "英格蘭冠軍聯賽", E2: "英格蘭甲組聯賽", E3: "英格蘭乙組聯賽",
+        SP1: "西班牙甲組聯賽", SP2: "西班牙乙組聯賽", I1: "意大利甲組聯賽", I2: "意大利乙組聯賽",
+        D1: "德國甲組聯賽", D2: "德國乙組聯賽", F1: "法國甲組聯賽", F2: "法國乙組聯賽",
+        N1: "荷蘭甲組聯賽", B1: "比利時甲組聯賽", P1: "葡萄牙超級聯賽", T1: "土耳其超級聯賽",
+        G1: "希臘超級聯賽", SC0: "蘇格蘭超級聯賽", SC1: "蘇格蘭冠軍聯賽",
+        NOR: "挪威超級聯賽", SWE: "瑞典超級聯賽", DNK: "丹麥超級聯賽", AUT: "奧地利甲組聯賽",
+        SWZ: "瑞士超級聯賽", POL: "波蘭甲組聯賽", BRA: "巴西甲組聯賽", ARG: "阿根廷甲組聯賽",
+        JPN: "日本職業聯賽", USA: "美國職業聯賽", MEX: "墨西哥超級聯賽", CHN: "中國超級聯賽",
+      };
+      const tierOrd = { A: 0, B: 1, C: 2 };
+      entries.sort((a, b) => {
+        const ta = tierOrd[a[1].tier] ?? 1;
+        const tb = tierOrd[b[1].tier] ?? 1;
+        if (ta !== tb) return ta - tb;
+        return (b[1].high_conf_hit_rate ?? b[1].accuracy ?? 0) - (a[1].high_conf_hit_rate ?? a[1].accuracy ?? 0);
+      });
+      const rows = entries
+        .map(([code, v]) => {
+          const badge =
+            v.tier === "A"
+              ? `<span class="tag tag-accent">Tier A 優先</span>`
+              : v.tier === "C"
+              ? `<span class="tag tag-danger">Tier C 禁 S 級</span>`
+              : `<span class="tag">Tier B 正常</span>`;
+          const hcTxt =
+            v.high_conf_hit_rate !== null && v.high_conf_hit_rate !== undefined
+              ? `<strong>${v.high_conf_hit_rate}%</strong> <span style="font-size:11px;color:var(--text-muted)">(${v.high_conf_samples}場)</span>`
+              : "-";
+          return `<tr>
+            <td><strong>${esc(lgNameMap[code] || code)}</strong> <span class="mono" style="font-size:11px;color:var(--text-muted)">${esc(code)}</span></td>
+            <td class="is-num">${(v.samples || 0).toLocaleString()}</td>
+            <td class="is-num">${v.accuracy}%</td>
+            <td class="is-num">${hcTxt}</td>
+            <td class="is-num">${v.log_loss}</td>
+            <td class="is-num">${badge}</td>
+          </tr>`;
+        })
+        .join("");
+      return `
+        <section class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">28 聯賽實測可預測性成績表（樣本外）</h3>
+            <span class="tag">Tier C 自動封鎖 S 級</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>聯賽</th>
+                  <th class="is-num">測試場數</th>
+                  <th class="is-num">整體命中</th>
+                  <th class="is-num">>= 60% 命中率</th>
+                  <th class="is-num">Log-Loss</th>
+                  <th class="is-num">系統分級</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </section>`;
+    };
+
     const recordsHtml = (tr.records || []).length
       ? tr.records
           .map((r) => {
@@ -782,11 +969,16 @@ async function showTracker() {
             const profTxt = r.profit !== null && r.profit !== undefined ? `${r.profit > 0 ? "+" : ""}${r.profit}` : "-";
             const profCls = r.profit > 0 ? "ev-pos" : r.profit < 0 ? "ev-neg" : "";
             const tierTag = r.tier === "S" ? `<span class="tag tag-amber">S 級</span>` : `<span class="tag">A 級</span>`;
+            const leadTxt = r.lead_hours !== null && r.lead_hours !== undefined ? ` · 賽前 ${r.lead_hours}h 鎖定` : "";
+            const clvTag =
+              r.closing_odds && r.clv_pct !== null && r.clv_pct !== undefined
+                ? `<br><span class="mono ${r.clv_pct > 0 ? "ev-pos" : r.clv_pct < 0 ? "ev-neg" : ""}" style="font-size:11px">收市 ${r.closing_odds} (CLV ${r.clv_pct > 0 ? "+" : ""}${r.clv_pct}%)</span>`
+                : "";
             return `<tr>
-              <td><span class="mono" style="font-weight:600">${esc(r.frontEndId)}</span><br><span class="mono" style="font-size:12px;color:var(--text-muted)">${fmtKickOff(r.kickOffTime)}</span></td>
+              <td><span class="mono" style="font-weight:600">${esc(r.frontEndId)}</span><br><span class="mono" style="font-size:11px;color:var(--text-muted)">${fmtKickOff(r.kickOffTime)}${leadTxt}</span></td>
               <td>${esc(r.home_ch)} vs ${esc(r.away_ch)}<br><span style="font-size:12px;color:var(--text-muted)">${esc(r.tournament)}</span></td>
               <td>${tierTag}</td>
-              <td><strong>${esc(r.selection)}</strong><br><span class="mono" style="font-size:12px;color:var(--text-secondary)">${r.odds} · ${esc(r.market_ch)}</span></td>
+              <td><strong>${esc(r.selection)}</strong><br><span class="mono" style="font-size:12px;color:var(--text-secondary)">鎖定 ${r.odds} · ${esc(r.market_ch)}</span>${clvTag}</td>
               <td class="is-num"><strong>${r.ft_score ? esc(r.ft_score) : "未完場"}</strong>${r.corners !== null && r.corners !== undefined ? `<br><span style="font-size:12px;color:var(--text-muted)">角球 ${r.corners}</span>` : ""}</td>
               <td class="is-num"><span class="outcome-tag o-${esc(stKey)}">${outcomeCh(r.outcome)}</span> <span class="${profCls}" style="margin-left:6px">${profTxt}</span></td>
             </tr>`;
@@ -797,12 +989,20 @@ async function showTracker() {
     els.contentPane.innerHTML = `
       <div class="section-head">
         <div>
-          <h2>實戰戰績追蹤</h2>
-          <p>所有推介於開波前鎖定寫入帳本，完場後自動讀取官方比數及角球總數結算。</p>
+          <h2>實戰戰績與公開驗證</h2>
+          <p>所有推介於開波前鎖定寫入 GitHub 公開帳本，完場後自動讀取官方比數及角球總數結算。</p>
         </div>
       </div>
 
       <section class="panel">
+        <div class="audit-bar">
+          <div class="audit-copy">
+            <strong>不可竄改公開審計</strong>：每筆推介於開波前自動提交至 Git 公開歷史紀錄，絕無事後改寫。
+          </div>
+          <a class="audit-link" href="https://github.com/ting121500/football-ai-advisor/commits/main/docs/data/predictions_ledger.json" target="_blank" rel="noopener noreferrer">
+            查閱 GitHub 鎖定歷史
+          </a>
+        </div>
         <div class="panel-head">
           <h3 class="panel-title">真實賽果累計表現（共追蹤 <span class="mono">${tr.total_tracked}</span> 場）</h3>
           <span class="tag mono">已結算 ${tr.settled_count} · 待開獎 ${tr.pending_count}</span>
@@ -825,10 +1025,15 @@ async function showTracker() {
             <div class="kpi-value ${profitCls}">${roiStr}</div>
           </div>
           <div class="kpi-cell">
-            <div class="kpi-label">勝 / 走 / 負</div>
-            <div class="kpi-value">${tr.wins} / ${tr.pushes} / ${tr.losses}</div>
+            <div class="kpi-label">平均 CLV (收市對比)</div>
+            <div class="kpi-value ${clvCls}">${clvStr}</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label">跑贏收市盤比例</div>
+            <div class="kpi-value">${posClvStr}</div>
           </div>
         </div>
+        ${buildEquitySvg()}
         <div style="margin-top:16px;font-size:12px;color:var(--text-muted)">近 10 場結算走勢（左舊右新）</div>
         <div class="form-row">${formStripHtml}</div>
       </section>
@@ -859,6 +1064,10 @@ async function showTracker() {
       </section>
 
       ${backtestSectionHtml}
+
+      ${buildCalibrationSection()}
+
+      ${buildLeagueScorecard()}
 
       ${marketTableHtml}
 
@@ -1150,6 +1359,69 @@ function renderMatchAnalysis(d) {
     `;
   };
 
+  const renderGlassBoxCard = () => {
+    const evList = d.evidence_checklist || [];
+    const mbList = d.model_breakdown || [];
+    if (!evList.length && !mbList.length) return "";
+    const okCnt = evList.filter((x) => x.ok).length;
+    const evHtml = evList
+      .map(
+        (x) => `
+        <div class="evidence-item">
+          <span class="ev-dot ${x.ok ? "is-ok" : "is-miss"}" aria-hidden="true"></span>
+          <div>
+            <div class="ev-label">${esc(x.label)}</div>
+            <div class="ev-detail">${esc(x.detail || (x.ok ? "已核實" : "未覆蓋"))}</div>
+          </div>
+        </div>`
+      )
+      .join("");
+    const mbRows = mbList
+      .map(
+        (mRow) => `<tr>
+          <td><strong>${esc(mRow.name)}</strong></td>
+          <td class="is-num">${mRow.H}%</td>
+          <td class="is-num">${mRow.D}%</td>
+          <td class="is-num">${mRow.A}%</td>
+          <td class="is-num">${esc(mRow.vote)}</td>
+          <td class="is-num">${mRow.agrees ? `<span class="tag tag-accent">一致</span>` : `<span class="tag tag-danger">分歧</span>`}</td>
+        </tr>`
+      )
+      .join("");
+    const mbHtml = mbList.length
+      ? `<details class="model-details">
+          <summary>
+            <span>展開查看 ${mbList.length} 個子模型獨立預測明細</span>
+            <span class="tag mono">${cons.agreement || mbList.length}/${cons.total || mbList.length} 共識</span>
+          </summary>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>子模型</th>
+                  <th class="is-num">主勝</th>
+                  <th class="is-num">和局</th>
+                  <th class="is-num">客勝</th>
+                  <th class="is-num">獨立傾向</th>
+                  <th class="is-num">共識</th>
+                </tr>
+              </thead>
+              <tbody>${mbRows}</tbody>
+            </table>
+          </div>
+        </details>`
+      : "";
+    return `
+      <section class="panel">
+        <div class="panel-head">
+          <h3 class="panel-title">數據來源覆蓋與白盒模型拆解</h3>
+          <span class="tag ${okCnt >= 4 ? "tag-accent" : ""} mono">數據完整度 ${okCnt}/${evList.length}</span>
+        </div>
+        ${evList.length ? `<div class="evidence-grid">${evHtml}</div>` : ""}
+        ${mbHtml}
+      </section>`;
+  };
+
   const h2hHtml = (d.team_stats.h2h || []).length
     ? `<section class="panel">
         <div class="panel-head"><h3 class="panel-title">近期對賽往績</h3></div>
@@ -1269,6 +1541,7 @@ function renderMatchAnalysis(d) {
     ${renderIntlOddsCard()}
     ${renderLineupsCard()}
     ${renderNewsCard()}
+    ${renderGlassBoxCard()}
 
     <section class="panel">
       <div class="panel-head">

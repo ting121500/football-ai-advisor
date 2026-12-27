@@ -191,6 +191,9 @@ async def export_all() -> Dict[str, Any]:
     if recorded_now:
         print(f"Locked {recorded_now} new pre-match picks into predictions_ledger.json.")
 
+    # Update pre-kickoff closing odds & CLV% for pending locked picks (freezes at kickoff)
+    pred_tracker.update_closing_odds(all_matches, now_ts=now)
+
     parlays_data = predictor.build_parlays(all_matches, odds_movements=odds_movements, now_ts=now)
     tracker_summary = pred_tracker.build_summary()
 

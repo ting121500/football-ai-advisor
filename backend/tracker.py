@@ -364,12 +364,16 @@ class PredictionTracker:
             if not bp.get("market") or not bp.get("odds"):
                 continue
 
+            ko_ts_val = p.get("kickOffTs") or parse_kickoff_ts(p.get("kickOffTime"))
+            lead_h = round(max(0.0, (float(ko_ts_val) - now) / 3600.0), 1) if ko_ts_val else None
+
             self.entries.append({
                 "match_id": mid,
                 "frontEndId": p.get("frontEndId") or "",
                 "kickOffTime": p.get("kickOffTime") or "",
-                "kickOffTs": p.get("kickOffTs") or parse_kickoff_ts(p.get("kickOffTime")),
+                "kickOffTs": ko_ts_val,
                 "recorded_at": round(now, 1),
+                "lead_hours": lead_h,
                 "tournament": (p.get("tournament") or {}).get("name_ch") or "",
                 "home_ch": (p.get("homeTeam") or {}).get("name_ch") or "",
                 "away_ch": (p.get("awayTeam") or {}).get("name_ch") or "",
@@ -381,6 +385,8 @@ class PredictionTracker:
                 "line": bp.get("line"),
                 "selection": bp.get("selection") or "",
                 "odds": float(bp["odds"]),
+                "closing_odds": float(bp["odds"]),
+                "clv_pct": 0.0,
                 "prob": float(bp.get("prob") or 0.0),
                 "ev": float(bp.get("ev") or 0.0),
                 "confidence_pct": int(p.get("confidence_pct") or 0),
@@ -399,6 +405,50 @@ class PredictionTracker:
         if added:
             self.save()
         return added
+
+    @staticmethod
+    def _lookup_live_odds(match: Dict[str, Any], market: str, side: str, line: Optional[str]) -> Optional[float]:
+        odds = match.get("odds") or {}
+        mk = (market or "").upper()
+        sd = (side or "").upper()
+        if mk in ("HAD", "FHA"):
+            pool = odds.get(mk) or {}
+            v = pool.get(sd)
+            return float(v) if v and float(v) > 1.0 else None
+        if mk in ("HDC", "HIL", "CHL"):
+            lines = odds.get(mk) or []
+            for ln in lines:
+                if line is None or str(ln.get("condition") or "").strip() == str(line).strip():
+                    v = ln.get(sd)
+                    if v and float(v) > 1.0:
+                        return float(v)
+        return None
+
+    def update_closing_odds(self, matches: List[Dict[str, Any]], now_ts: Optional[float] = None) -> int:
+        """Update pre-kickoff closing odds and CLV% for pending entries; freezes automatically once match starts."""
+        now = time.time() if now_ts is None else now_ts
+        by_id = {str(m.get("id") or ""): m for m in matches if m.get("id")}
+        updated = 0
+        for e in self.entries:
+            if e.get("status") != "pending":
+                continue
+            if is_match_started(e.get("kickOffTime"), None, False, now_ts=now):
+                continue
+            m = by_id.get(str(e.get("match_id") or ""))
+            if not m:
+                continue
+            cur = self._lookup_live_odds(m, e.get("market") or "", e.get("side") or "", e.get("line"))
+            if cur and cur > 1.0:
+                locked = float(e.get("odds") or 0.0)
+                if locked > 1.0:
+                    clv = round(((locked / cur) - 1.0) * 100.0, 2)
+                    if e.get("closing_odds") != cur or e.get("clv_pct") != clv:
+                        e["closing_odds"] = round(cur, 3)
+                        e["clv_pct"] = clv
+                        updated += 1
+        if updated:
+            self.save()
+        return updated
 
     def settle_pending(
         self, official_results: Dict[str, Dict[str, Any]], now_ts: Optional[float] = None
@@ -472,7 +522,34 @@ class PredictionTracker:
             market_stats.append(st)
 
         recent_form = [e.get("outcome") for e in settled[-10:]]
-        recent_records = list(reversed(self.entries[-35:]))
+
+        # CLV (Closing Line Value) summary across tracked entries with observed closing odds
+        clv_vals = [float(e["clv_pct"]) for e in self.entries if e.get("clv_pct") is not None]
+        avg_clv = round(sum(clv_vals) / len(clv_vals), 2) if clv_vals else None
+        pos_clv_rate = round((sum(1 for v in clv_vals if v > 0.0) / len(clv_vals)) * 100.0, 1) if clv_vals else None
+
+        # Equity curve (cumulative flat-stake profit in units across settled matches)
+        equity_curve: List[Dict[str, Any]] = []
+        cum = 0.0
+        for idx, e in enumerate(settled, start=1):
+            prof = float(e.get("profit") or 0.0)
+            cum = round(cum + prof, 2)
+            equity_curve.append({
+                "n": idx,
+                "frontEndId": e.get("frontEndId") or "",
+                "match": f"{e.get('home_ch') or ''} vs {e.get('away_ch') or ''}",
+                "outcome": e.get("outcome"),
+                "profit": round(prof, 2),
+                "cum_profit": cum,
+            })
+
+        # Ensure lead_hours is populated for display on all recent records
+        recent_records = []
+        for e in reversed(self.entries[-35:]):
+            rec = dict(e)
+            if rec.get("lead_hours") is None and rec.get("kickOffTs") and rec.get("recorded_at"):
+                rec["lead_hours"] = round(max(0.0, (float(rec["kickOffTs"]) - float(rec["recorded_at"])) / 3600.0), 1)
+            recent_records.append(rec)
 
         return {
             "total_tracked": len(self.entries),
@@ -486,6 +563,10 @@ class PredictionTracker:
             "s_tier_settled": len(s_settled),
             "total_profit": total_profit,
             "roi_pct": roi,
+            "avg_clv_pct": avg_clv,
+            "positive_clv_rate": pos_clv_rate,
+            "clv_samples": len(clv_vals),
+            "equity_curve": equity_curve,
             "recent_10_outcomes": recent_form,
             "by_market": market_stats,
             "records": recent_records,

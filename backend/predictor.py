@@ -2138,6 +2138,7 @@ class FootballPredictorEngine:
             "agreement": 2, "total": 2, "spread_pct": 4.0,
             "stable": True, "label": "盤口＋統計模型一致", "penalty": 0.0,
         }
+        model_breakdown: List[Dict[str, Any]] = []
 
         if has_full_hist and self.scaler is not None and self.scaler_1x2 is not None and self.m1_lr is not None:
             oh = had["H"] if had else None
@@ -2177,6 +2178,27 @@ class FootballPredictorEngine:
 
             top_cls = int(np.argmax(cal_ens))
             all_7 = (p_m1, p_m2, p_m3, p_m4, p_m5, p_m6, p_m7)
+            vote_labels = ("主勝", "和局", "客勝")
+            model_names = (
+                "邏輯迴歸 (LR)",
+                "深度神經網絡 (MLP)",
+                "梯度提升樹 (GBDT)",
+                "交叉特徵模型 (XGB-like)",
+                "基本面特徵模型",
+                "泊松入球模型",
+                "市場殘差模型 (v7)",
+            )
+            model_breakdown = [
+                {
+                    "name": nm,
+                    "H": round(float(pm[0]) * 100.0, 1),
+                    "D": round(float(pm[1]) * 100.0, 1),
+                    "A": round(float(pm[2]) * 100.0, 1),
+                    "vote": vote_labels[int(np.argmax(pm))],
+                    "agrees": int(np.argmax(pm)) == top_cls,
+                }
+                for nm, pm in zip(model_names, all_7)
+            ]
             agree = sum(1 for p in all_7 if int(np.argmax(p)) == top_cls)
             cls_probs = [float(p[top_cls]) for p in (p_m1, p_m2, p_m3, p_m4, p_m5, p_m7)]
             spread = (max(cls_probs) - min(cls_probs)) * 100.0
@@ -2592,6 +2614,46 @@ class FootballPredictorEngine:
             pool = [c for c in opts if c["odds"] >= 1.40] or opts
             return max(pool, key=lambda c: c["prob"] * 0.45 + c["ev"] * 2.4 + (7.0 if c.get("main") else 0.0))
 
+        if not model_breakdown:
+            vote_labels = ("主勝", "和局", "客勝")
+            ens_top = int(np.argmax([final_h, final_d, final_a]))
+            mkt_arr = (mp_h, mp_d, mp_a)
+            model_breakdown.append({
+                "name": "市場去水盤口",
+                "H": round(mp_h * 100.0, 1), "D": round(mp_d * 100.0, 1), "A": round(mp_a * 100.0, 1),
+                "vote": vote_labels[int(np.argmax(mkt_arr))],
+                "agrees": int(np.argmax(mkt_arr)) == ens_top,
+            })
+            if data_level != "market_model":
+                sp_arr = (sp_h, sp_d, sp_a)
+                model_breakdown.append({
+                    "name": "泊松統計模型",
+                    "H": round(sp_h * 100.0, 1), "D": round(sp_d * 100.0, 1), "A": round(sp_a * 100.0, 1),
+                    "vote": vote_labels[int(np.argmax(sp_arr))],
+                    "agrees": int(np.argmax(sp_arr)) == ens_top,
+                })
+
+        evidence_checklist = [
+            {"key": "hkjc", "label": "馬會即時盤口", "ok": bool(had), "detail": "已同步" if had else "無主客和盤"},
+            {
+                "key": "history", "label": "歷史戰績模型", "ok": bool(has_full_hist or has_espn_hist),
+                "detail": "69,762 場主庫" if has_full_hist else ("ESPN 2季戰績" if has_espn_hist else "未覆蓋"),
+            },
+            {"key": "standings", "label": "積分榜與戰意", "ok": bool(has_espn), "detail": "ESPN 即時" if has_espn else "無積分資料"},
+            {
+                "key": "intl_odds", "label": "國際盤口對比", "ok": bool(intl_comparison),
+                "detail": intl_comparison["provider"] if intl_comparison else "暫未匹配",
+            },
+            {
+                "key": "news", "label": "賽前新聞情報", "ok": bool(news_public and news_public.get("articles")),
+                "detail": f"{len(news_public['articles'])} 篇報導" if (news_public and news_public.get("articles")) else "暫無相關新聞",
+            },
+            {
+                "key": "lineups", "label": "臨場正選陣容", "ok": bool(espn_sum.get("lineups")),
+                "detail": "已公布正選" if espn_sum.get("lineups") else "開波前 60 分鐘公布",
+            },
+        ]
+
         return {
             "match": {
                 "id": match["id"], "frontEndId": match["frontEndId"],
@@ -2606,6 +2668,8 @@ class FootballPredictorEngine:
                 "has_historical_ml": has_full_hist, "has_espn_standings": has_espn,
                 "has_corner_history": stat_corn_mu is not None,
             },
+            "evidence_checklist": evidence_checklist,
+            "model_breakdown": model_breakdown,
             "consensus": consensus_info,
             "sniper_tier": sniper_tier,
             "odds_movement": odds_movement,
