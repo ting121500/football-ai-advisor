@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .data_fetcher import data_hub, is_match_ended, is_match_started
+from .news_intel import news_engine
 from .predictor import FootballPredictorEngine
 from .tracker import OddsMovementTracker, PredictionTracker
 
@@ -33,10 +34,12 @@ async def export_all() -> Dict[str, Any]:
     now = time.time()
     res = await data_hub.get_hkjc_matches(force=True)
     all_matches = data_hub.filter_active_matches(res["matches"], now_ts=now)
+    news_map: Dict[str, Dict[str, Any]] = {}
     if all_matches:
-        await asyncio.gather(
+        _, _, news_map = await asyncio.gather(
             data_hub.hydrate_espn_forms_for_matches(all_matches),
             data_hub.hydrate_espn_summaries_for_matches(all_matches),
+            news_engine.hydrate_for_matches(all_matches),
         )
 
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
@@ -99,7 +102,8 @@ async def export_all() -> Dict[str, Any]:
     for m in all_matches:
         try:
             om = odds_movements.get(m["id"])
-            an = predictor.analyze_match(m, odds_movement=om)
+            mn = news_map.get(str(m["id"]))
+            an = predictor.analyze_match(m, odds_movement=om, match_news=mn)
             an_compact = dict(an)
             an_compact.pop("model_info", None)
             analyses[m["id"]] = an_compact
@@ -206,6 +210,7 @@ async def export_all() -> Dict[str, Any]:
             "tournament": m["tournament"],
             "runningResult": m.get("runningResult"),
             "tier": match_tiers.get(m["id"], "A"),
+            "has_news_risk": bool((analyses.get(m["id"]) or {}).get("news_intel", {}).get("has_risk") if (analyses.get(m["id"]) or {}).get("news_intel") else False),
             "odds_movement": {
                 "has_steam": bool(om and om["has_steam"]),
                 "has_drift": bool(om and om["has_drift"]),

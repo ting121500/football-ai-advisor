@@ -2021,7 +2021,10 @@ class FootballPredictorEngine:
     # -----------------------------------------------------------------------
 
     def analyze_match(
-        self, match: Dict[str, Any], odds_movement: Optional[Dict[str, Any]] = None
+        self,
+        match: Dict[str, Any],
+        odds_movement: Optional[Dict[str, Any]] = None,
+        match_news: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not self._ready:
             self.train_or_load()
@@ -2517,8 +2520,34 @@ class FootballPredictorEngine:
             value_pick = val_pool[0]
 
         fd_lg_for_gate = HKJC_TO_FD_LEAGUE.get(tourn_code) or (self.state.team_league.get(h_hist) if h_hist else None)
+        # Option 1 News Risk Guard: detect negative news against backed side (blocks S-tier without distorting calibrated probs)
+        news_risk = False
+        news_risk_msg = ""
+        if match_news and best_pick:
+            h_sc = float(match_news.get("home_score") or 0.0)
+            a_sc = float(match_news.get("away_score") or 0.0)
+            h_fl = "、".join(match_news.get("home_flags") or [])
+            a_fl = "、".join(match_news.get("away_flags") or [])
+            mk_bp = best_pick.get("market")
+            side_bp = best_pick.get("code") or best_pick.get("side") or ""
+            if mk_bp in ("HAD", "HDC"):
+                if side_bp == "H" and h_sc <= -0.8:
+                    news_risk = True
+                    news_risk_msg = f"新聞風險提示：{home_ch}近 72 小時出現負面新聞（{h_fl or '傷停/動盪'}），已阻止升上 S 級，請先查閱下方新聞詳情。"
+                elif side_bp == "A" and a_sc <= -0.8:
+                    news_risk = True
+                    news_risk_msg = f"新聞風險提示：{away_ch}近 72 小時出現負面新聞（{a_fl or '傷停/動盪'}），已阻止升上 S 級，請先查閱下方新聞詳情。"
+            elif mk_bp == "HIL" and (h_sc <= -1.0 or a_sc <= -1.0):
+                news_risk = True
+                who = home_ch if h_sc <= a_sc else away_ch
+                fl = h_fl if h_sc <= a_sc else a_fl
+                news_risk_msg = f"新聞風險提示：{who}近期出現重要陣容新聞（{fl or '傷停警號'}），可能影響入球節奏，請先查閱新聞詳情。"
+
         confidence = self._compute_confidence(best_pick, data_level, consensus_info)
-        sniper_tier = self._classify_sniper_tier(best_pick, data_level, consensus_info, odds_movement, league_code=fd_lg_for_gate)
+        sniper_tier = self._classify_sniper_tier(
+            best_pick, data_level, consensus_info, odds_movement,
+            league_code=fd_lg_for_gate, news_risk=news_risk,
+        )
         prof_state = self.state if has_full_hist else (self.espn_state if has_espn_hist else self.state)
         prof_h_key = h_hist if has_full_hist else (h_espn_hist if has_espn_hist else None)
         prof_a_key = a_hist if has_full_hist else (a_espn_hist if has_espn_hist else None)
@@ -2542,6 +2571,20 @@ class FootballPredictorEngine:
             exp_home_goals, exp_away_goals, exp_corners, btts_prob,
             home_profile, away_profile, h2h_list, consensus_info, odds_movement, sniper_tier
         )
+        if news_risk_msg:
+            reasons.insert(1, news_risk_msg)
+            reasons = reasons[:6]
+
+        news_public = None
+        if match_news and match_news.get("articles"):
+            news_public = {
+                "home_score": match_news.get("home_score", 0.0),
+                "away_score": match_news.get("away_score", 0.0),
+                "home_flags": match_news.get("home_flags") or [],
+                "away_flags": match_news.get("away_flags") or [],
+                "has_risk": bool(match_news.get("has_risk") or news_risk),
+                "articles": match_news.get("articles") or [],
+            }
 
         def _best_in_market(opts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
             if not opts:
@@ -2568,6 +2611,7 @@ class FootballPredictorEngine:
             "odds_movement": odds_movement,
             "intl_odds": intl_comparison,
             "lineups": espn_sum.get("lineups"),
+            "news_intel": news_public,
             "summary": {
                 "best_pick": best_pick, "high_win_pick": high_win_pick,
                 "safe_pick": safe_pick, "value_pick": value_pick,
@@ -2715,6 +2759,7 @@ class FootballPredictorEngine:
         consensus: Dict[str, Any],
         odds_movement: Optional[Dict[str, Any]],
         league_code: Optional[str] = None,
+        news_risk: bool = False,
     ) -> Dict[str, Any]:
         """Classify match into S-Tier Sniper / A-Tier Pick / NO_BET Skip Guard."""
         support_steam = False
@@ -2770,6 +2815,7 @@ class FootballPredictorEngine:
 
         is_s_tier = (
             mk_allowed
+            and not news_risk
             and lg_tier != "C"
             and data_level == "full_ml"
             and consensus.get("agreement", 0) >= tot_models
@@ -2784,7 +2830,7 @@ class FootballPredictorEngine:
             return {
                 "tier": "S", "label": "S 級・狙擊極穩", "short_label": "S 級狙擊",
                 "reason": f"{tot_models}/{tot_models} 模型完全一致（誤差 {consensus.get('spread_pct')}%），校準後勝率達 {prob:.1f}% 且{steam_txt}，通過聯賽與玩法雙重回測門檻。",
-                "support_steam": support_steam, "adverse_drift": False,
+                "support_steam": support_steam, "adverse_drift": False, "news_risk": False,
             }
 
         # Strict Mode C (寧缺勿濫): require real stats/history, backtest-approved market, >= 56% calibrated prob & EV >= 0
@@ -2797,13 +2843,14 @@ class FootballPredictorEngine:
             return {
                 "tier": "NO_BET", "label": "建議觀望 / 跳過", "short_label": "建議跳過",
                 "reason": "未達嚴格校準勝率（>= 56%）或正值搏率（EV >= 0%）門檻，或者缺乏歷史數據支撐，寧缺勿濫。",
-                "support_steam": support_steam, "adverse_drift": False,
+                "support_steam": support_steam, "adverse_drift": False, "news_risk": news_risk,
             }
 
         return {
             "tier": "A", "label": "A 級・精選重心", "short_label": "A 級重心",
-            "reason": "通過校準勝率與正值搏率門檻，模型共識穩定，可按平注紀律適量參考。",
-            "support_steam": support_steam, "adverse_drift": False,
+            "reason": "通過校準勝率與正值搏率門檻，模型共識穩定，可按平注紀律適量參考。"
+            + ("（留意：有相關陣容新聞警號，已鎖定不可升上 S 級）" if news_risk else ""),
+            "support_steam": support_steam, "adverse_drift": False, "news_risk": news_risk,
         }
 
     def _compute_confidence(self, best_pick: Optional[Dict[str, Any]], data_level: str, consensus: Dict[str, Any]) -> Dict[str, Any]:

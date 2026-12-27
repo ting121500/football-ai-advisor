@@ -355,6 +355,7 @@ function renderMatchList() {
       const liveTag = isLive ? `<span class="tag tag-accent"><span class="status-dot" aria-hidden="true"></span>進行中</span>` : "";
       const sTag = m.tier === "S" ? `<span class="tag tag-amber">S 級</span>` : "";
       const steamTag = m.odds_movement?.has_steam ? `<span class="tag tag-amber">跌水</span>` : "";
+      const newsTag = m.has_news_risk ? `<span class="tag tag-danger">新聞警號</span>` : "";
       const oddsHtml = had
         ? `
           <div class="mc-odds">
@@ -372,7 +373,7 @@ function renderMatchList() {
               <span class="mc-league">${esc(m.tournament.name_ch)}</span>
             </div>
             <div class="mc-head-right">
-              ${sTag}${steamTag}${liveTag}
+              ${sTag}${steamTag}${newsTag}${liveTag}
               <span class="mono">${fmtKickOff(m.kickOffTime)}</span>
             </div>
           </div>
@@ -433,6 +434,7 @@ async function showTopPicks() {
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
               ${state.picksTab === "high_win" ? `<span class="tag tag-accent">高勝率 >= 65%</span>` : tierTagHtml(p.sniper_tier)}
+              ${p.sniper_tier?.news_risk ? `<span class="tag tag-danger">新聞警號</span>` : ""}
               ${p.odds_movement?.has_steam ? `<span class="tag tag-amber">急跌水</span>` : ""}
               ${p.odds_movement?.has_drift ? `<span class="tag tag-danger">升水異動</span>` : ""}
             </div>
@@ -1074,6 +1076,38 @@ function renderMatchAnalysis(d) {
     </section>`;
   };
 
+  const renderNewsCard = () => {
+    const ni = d.news_intel;
+    if (!ni || !(ni.articles || []).length) return "";
+    const sideLabel = (sd) => (sd === "H" ? m.homeTeam.name_ch : sd === "A" ? m.awayTeam.name_ch : "雙方相關");
+    const tagCls = (t) =>
+      t === "傷停警號" || t === "易帥動盪"
+        ? "tag-danger"
+        : t === "輪換風險"
+        ? "tag-amber"
+        : t === "主力復出"
+        ? "tag-accent"
+        : "";
+    const rows = ni.articles
+      .map(
+        (a) => `<a class="news-item" href="${esc(a.url || "#")}" target="_blank" rel="noopener noreferrer">
+          <div style="min-width:0">
+            <div class="news-title">${esc(cleanCopy(a.title))}</div>
+            <div class="news-meta">${esc(sideLabel(a.team_side))} · ${esc(a.source)}${a.published ? ` · <span class="mono">${esc(a.published)}</span>` : ""}</div>
+          </div>
+          <span class="tag ${tagCls(a.tag)}" style="flex-shrink:0">${esc(a.tag)}</span>
+        </a>`
+      )
+      .join("");
+    return `<section class="panel">
+      <div class="panel-head">
+        <h3 class="panel-title">賽前新聞情報（過去 72 小時）</h3>
+        ${ni.has_risk ? `<span class="tag tag-danger">偵測到風險新聞</span>` : `<span class="tag">一般參考</span>`}
+      </div>
+      <div class="news-list">${rows}</div>
+    </section>`;
+  };
+
   const renderTeamBox = (t, sideLabel) => {
     const hasPublicStats = Boolean(t.rank || t.record || (t.recent_form && t.recent_form.length));
     const formHtml = (t.recent_form || []).length
@@ -1234,6 +1268,7 @@ function renderMatchAnalysis(d) {
     ${renderOddsMoveCard()}
     ${renderIntlOddsCard()}
     ${renderLineupsCard()}
+    ${renderNewsCard()}
 
     <section class="panel">
       <div class="panel-head">

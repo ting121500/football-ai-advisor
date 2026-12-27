@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .data_fetcher import data_hub, is_match_ended, is_match_started
+from .news_intel import news_engine
 from .predictor import FootballPredictorEngine
 from .tracker import OddsMovementTracker, PredictionTracker
 
@@ -85,6 +86,7 @@ async def list_matches(
         await asyncio.gather(
             data_hub.hydrate_espn_forms_for_matches(all_matches),
             data_hub.hydrate_espn_summaries_for_matches(all_matches),
+            news_engine.hydrate_for_matches(all_matches),
         )
     movements = odds_tracker.update_and_analyze(all_matches)
     for m in all_matches:
@@ -159,7 +161,8 @@ async def analyze_match(match_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="呢場賽事已經完場或搵唔到，請先更新賽事清單。")
 
     movements = odds_tracker.update_and_analyze(active)
-    return await asyncio.to_thread(predictor.analyze_match, target, movements.get(target["id"]))
+    mn = news_engine.match_news.get(str(target["id"]))
+    return await asyncio.to_thread(predictor.analyze_match, target, movements.get(target["id"]), mn)
 
 
 @app.get("/api/top-picks")

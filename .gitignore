@@ -16,5 +16,6 @@ data_cache/calibration_v6.json
 data_cache/ml_ensemble_v7.json
 data_cache/calibration_v7.json
 data_cache/espn_summaries_v7.json
+data_cache/match_news_v7.json
 data_cache/espn_standings_v4.json
 data_cache/espn_team_forms_v4.json
