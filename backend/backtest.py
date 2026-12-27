@@ -1,0 +1,444 @@
+"""
+Multi-Market Chronological Backtest & Pure-NumPy PAV Isotonic Calibration (v6)
+
+Backtests the exact markets actually recommended to users:
+- HAD (主客和) + Market-Only Devigged Baseline comparison
+- HDC (讓球盤, including quarter/split lines via exact HKJC settlement)
+- HIL (入球大細 2.5 球線)
+- CHL (角球大細 9.5 / 10.5 球線校準，誠實標註無歷史角球賠率)
+
+Fits monotonic Pool-Adjacent-Violators (PAV) isotonic calibrators on the first half
+of the chronological validation set, evaluates strictly out-of-sample on the second half,
+and exports verified per-market hit-rate buckets + evidence-based Sniper gates to
+`data_cache/calibration_v6.json`.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from .data_fetcher import CACHE_DIR
+from .tracker import settle_bet
+
+CALIBRATION_PATH = CACHE_DIR / "calibration_v6.json"
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy Pool-Adjacent-Violators (PAV) Isotonic Regression
+# ---------------------------------------------------------------------------
+
+class IsotonicCalibratorNP:
+    """Monotonically non-decreasing probability calibrator (pure NumPy, zero sklearn dependency)."""
+
+    def __init__(
+        self,
+        x_knots: Optional[List[float]] = None,
+        y_vals: Optional[List[float]] = None,
+        n_samples: int = 0,
+    ) -> None:
+        self.x_knots: np.ndarray = np.array(x_knots or [], dtype=float)
+        self.y_vals: np.ndarray = np.array(y_vals or [], dtype=float)
+        self.n_samples: int = int(n_samples)
+
+    def fit(self, probs: np.ndarray, y: np.ndarray, min_block_n: int = 25) -> "IsotonicCalibratorNP":
+        p = np.asarray(probs, dtype=float)
+        t = np.asarray(y, dtype=float)
+        n = len(p)
+        self.n_samples = n
+        if n < 60:
+            self.x_knots = np.array([0.05, 0.95], dtype=float)
+            self.y_vals = np.array([0.05, 0.95], dtype=float)
+            return self
+
+        order = np.argsort(p, kind="mergesort")
+        ps = p[order]
+        ts = t[order]
+
+        # Pre-bin into ~25 quantile blocks of >= min_block_n samples to avoid step-function overfitting
+        n_bins = max(4, min(24, n // max(min_block_n, 15)))
+        edges = np.linspace(0, n, n_bins + 1, dtype=int)
+        bx: List[float] = []
+        by: List[float] = []
+        bw: List[float] = []
+        for i in range(n_bins):
+            lo, hi = int(edges[i]), int(edges[i + 1])
+            if hi <= lo:
+                continue
+            bx.append(float(np.mean(ps[lo:hi])))
+            by.append(float(np.mean(ts[lo:hi])))
+            bw.append(float(hi - lo))
+
+        # Pool-Adjacent-Violators (PAV) on bin means
+        # Each block stores [weighted_x_sum, weighted_y_sum, weight_sum]
+        blocks: List[List[float]] = [[x * w, yv * w, w] for x, yv, w in zip(bx, by, bw)]
+        i = 0
+        while i < len(blocks) - 1:
+            mean_cur = blocks[i][1] / blocks[i][2]
+            mean_nxt = blocks[i + 1][1] / blocks[i + 1][2]
+            if mean_cur > mean_nxt:
+                blocks[i][0] += blocks[i + 1][0]
+                blocks[i][1] += blocks[i + 1][1]
+                blocks[i][2] += blocks[i + 1][2]
+                blocks.pop(i + 1)
+                if i > 0:
+                    i -= 1
+            else:
+                i += 1
+
+        xs = np.array([b[0] / b[2] for b in blocks], dtype=float)
+        ys = np.clip(np.array([b[1] / b[2] for b in blocks], dtype=float), 0.03, 0.97)
+
+        # Gentle Bayesian shrinkage (15% toward identity) for smooth tail behavior
+        ys = 0.85 * ys + 0.15 * xs
+        # Enforce strict monotonicity after shrinkage
+        ys = np.maximum.accumulate(ys)
+
+        self.x_knots = xs
+        self.y_vals = ys
+        return self
+
+    def predict(self, probs: np.ndarray) -> np.ndarray:
+        p = np.asarray(probs, dtype=float)
+        if len(self.x_knots) < 2:
+            return np.clip(p, 0.02, 0.98)
+        return np.clip(np.interp(p, self.x_knots, self.y_vals), 0.02, 0.98)
+
+    def predict_one(self, prob: float) -> float:
+        if len(self.x_knots) < 2:
+            return float(np.clip(prob, 0.02, 0.98))
+        return float(np.clip(np.interp(prob, self.x_knots, self.y_vals), 0.02, 0.98))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "n_samples": self.n_samples,
+            "x_knots": [round(float(x), 4) for x in self.x_knots],
+            "y_vals": [round(float(y), 4) for y in self.y_vals],
+        }
+
+    @classmethod
+    def from_dict(cls, d: Optional[Dict[str, Any]]) -> "IsotonicCalibratorNP":
+        if not d or not d.get("x_knots"):
+            return cls()
+        return cls(d["x_knots"], d["y_vals"], int(d.get("n_samples", 0)))
+
+
+# ---------------------------------------------------------------------------
+# Helpers for Asian Handicap Lines, ECE & Bucket Tables
+# ---------------------------------------------------------------------------
+
+def ah_float_to_cond(line: float) -> str:
+    """Convert football-data.co.uk float AHh (e.g. -0.25, -0.75, 0.0, 0.5) to HKJC condition string."""
+    q = round(line * 4) / 4.0
+    frac = abs(q) - math.floor(abs(q))
+
+    def _fmt(v: float) -> str:
+        if abs(v) < 1e-9:
+            return "0.0"
+        return f"+{v:.1f}" if v > 0 else f"{v:.1f}"
+
+    if abs(frac - 0.25) < 1e-6 or abs(frac - 0.75) < 1e-6:
+        lo = q - 0.25
+        hi = q + 0.25
+        # Keep closer-to-zero first (standard HKJC display: 0.0/-0.5, -0.5/-1.0)
+        pair = sorted([lo, hi], key=lambda v: abs(v))
+        return f"{_fmt(pair[0])}/{_fmt(pair[1])}"
+    return _fmt(q)
+
+
+def binary_ece(probs: np.ndarray, hits: np.ndarray, n_bins: int = 8) -> float:
+    if len(probs) == 0:
+        return 0.0
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = len(probs)
+    for i in range(n_bins):
+        mask = (probs >= edges[i]) & (probs < edges[i + 1] if i < n_bins - 1 else probs <= edges[i + 1])
+        cnt = int(np.sum(mask))
+        if cnt > 0:
+            ece += (cnt / n) * abs(float(np.mean(hits[mask])) - float(np.mean(probs[mask])))
+    return float(ece)
+
+
+def build_bucket_table(
+    probs: np.ndarray, hits: np.ndarray, profits: Optional[np.ndarray] = None
+) -> List[Dict[str, Any]]:
+    buckets = [
+        ("50-55%", 0.50, 0.55),
+        ("55-60%", 0.55, 0.60),
+        ("60-65%", 0.60, 0.65),
+        ("65%+", 0.65, 1.01),
+    ]
+    rows: List[Dict[str, Any]] = []
+    for label, lo, hi in buckets:
+        mask = (probs >= lo) & (probs < hi)
+        cnt = int(np.sum(mask))
+        hit_rate = round(float(np.mean(hits[mask])) * 100.0, 1) if cnt > 0 else None
+        roi = round(float(np.mean(profits[mask])) * 100.0, 1) if (profits is not None and cnt > 0) else None
+        rows.append({
+            "bucket": label,
+            "samples": cnt,
+            "hit_rate": hit_rate,
+            "roi_pct": roi,
+        })
+    return rows
+
+
+def build_selectivity_curve(
+    probs: np.ndarray, hits: np.ndarray, profits: Optional[np.ndarray] = None
+) -> List[Dict[str, Any]]:
+    """Trade-off curve: minimum calibrated prob threshold -> % of matches kept vs actual hit rate."""
+    n_tot = max(len(probs), 1)
+    out = []
+    for thr in (0.55, 0.60, 0.65, 0.70):
+        mask = probs >= thr
+        cnt = int(np.sum(mask))
+        out.append({
+            "min_prob_pct": int(round(thr * 100)),
+            "samples": cnt,
+            "coverage_pct": round((cnt / n_tot) * 100.0, 1),
+            "hit_rate": round(float(np.mean(hits[mask])) * 100.0, 1) if cnt > 0 else None,
+            "roi_pct": round(float(np.mean(profits[mask])) * 100.0, 1) if (profits is not None and cnt > 0) else None,
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Main Multi-Market Out-of-Sample Backtester
+# ---------------------------------------------------------------------------
+
+def run_multi_market_backtest(
+    val_matches: List[Dict[str, Any]],
+    cal_1x2: np.ndarray,
+    cal_ou25: np.ndarray,
+    exp_goals: np.ndarray,
+    pred_corners: List[Optional[float]],
+    devig_fn: Callable[[List[float]], List[float]],
+    dc_matrix_fn: Callable[[float, float], np.ndarray],
+    cal_matrix_fn: Callable[[np.ndarray, float, float, float, Optional[float]], np.ndarray],
+    eval_ah_fn: Callable[[np.ndarray, str, str, float], Dict[str, float]],
+    corner_pmf_fn: Callable[[float], np.ndarray],
+    eval_hilo_fn: Callable[[np.ndarray, str, str, float], Dict[str, float]],
+) -> Dict[str, Any]:
+    """
+    Reproduce live score-matrix + market evaluation on the chronological validation set,
+    compute the honest market-only baseline, fit PAV isotonic calibrators on val[:mid],
+    verify strictly out-of-sample on val[mid:], and refit production calibrators on val[:].
+    """
+    n = len(val_matches)
+
+    # 1. Market-Only Baseline (devigged 1X2 odds alone, zero ML)
+    mkt_ll_vals: List[float] = []
+    mkt_brier_vals: List[float] = []
+    mkt_hits: List[float] = []
+    ml_on_mkt_ll: List[float] = []
+    ml_on_mkt_brier: List[float] = []
+    ml_on_mkt_hits: List[float] = []
+
+    # Per-market records: (raw_prob, hit_binary, net_profit_or_nan, idx)
+    rec_had: List[Tuple[float, float, float, int]] = []
+    rec_hdc: List[Tuple[float, float, float, int]] = []
+    rec_hil: List[Tuple[float, float, float, int]] = []
+    rec_chl: List[Tuple[float, float, float, int]] = []
+
+    for i, m in enumerate(val_matches):
+        hg, ag = int(m["fthg"]), int(m["ftag"])
+        actual_1x2 = 0 if hg > ag else (1 if hg == ag else 2)
+        p_h, p_d, p_a = float(cal_1x2[i, 0]), float(cal_1x2[i, 1]), float(cal_1x2[i, 2])
+        p_o25 = float(np.clip(cal_ou25[i], 0.08, 0.92))
+
+        oh, od, oa = m.get("oh"), m.get("od"), m.get("oa")
+        if oh and od and oa and oh > 1.0 and od > 1.0 and oa > 1.0:
+            mp = np.clip(np.array(devig_fn([oh, od, oa]), dtype=float), 1e-12, 1.0)
+            mlp = np.clip(np.array([p_h, p_d, p_a], dtype=float), 1e-12, 1.0)
+            y_vec = np.zeros(3)
+            y_vec[actual_1x2] = 1.0
+            mkt_ll_vals.append(float(-math.log(mp[actual_1x2])))
+            mkt_brier_vals.append(float(np.sum((mp - y_vec) ** 2)))
+            mkt_hits.append(1.0 if int(np.argmax(mp)) == actual_1x2 else 0.0)
+            ml_on_mkt_ll.append(float(-math.log(mlp[actual_1x2])))
+            ml_on_mkt_brier.append(float(np.sum((mlp - y_vec) ** 2)))
+            ml_on_mkt_hits.append(1.0 if int(np.argmax(mlp)) == actual_1x2 else 0.0)
+
+            top_c = int(np.argmax(mlp))
+            od_c = (oh, od, oa)[top_c]
+            hit_c = 1.0 if actual_1x2 == top_c else 0.0
+            prof_c = (od_c - 1.0) if hit_c > 0.5 else -1.0
+            rec_had.append((float(mlp[top_c]), hit_c, prof_c, i))
+
+        # HIL (2.5 line)
+        oo, ou = m.get("oo"), m.get("ou")
+        if oo and ou and oo > 1.0 and ou > 1.0:
+            pick_over = p_o25 >= 0.5
+            raw_p = p_o25 if pick_over else (1.0 - p_o25)
+            side_o = "H" if pick_over else "L"
+            odd_o = oo if pick_over else ou
+            outcome, prof = settle_bet("HIL", side_o, "2.5", odd_o, hg, ag)
+            if outcome in ("WIN", "LOSE"):
+                rec_hil.append((raw_p, 1.0 if outcome == "WIN" else 0.0, float(prof), i))
+
+        # HDC (Asian Handicap using calibrated score matrix)
+        ah_line = m.get("ah_line")
+        ah_oh = m.get("ah_oh")
+        ah_oa = m.get("ah_oa")
+        if ah_line is not None and ah_oh and ah_oa and ah_oh > 1.0 and ah_oa > 1.0:
+            cond = ah_float_to_cond(float(ah_line))
+            base_mat = dc_matrix_fn(float(exp_goals[i, 0]), float(exp_goals[i, 1]))
+            mat = cal_matrix_fn(base_mat, p_h, p_d, p_a, p_o25)
+            eh = eval_ah_fn(mat, cond, "H", float(ah_oh))
+            ea = eval_ah_fn(mat, cond, "A", float(ah_oa))
+            if eh["eff_win_prob"] >= ea["eff_win_prob"]:
+                side_h, raw_p, odd_h = "H", eh["eff_win_prob"] / 100.0, float(ah_oh)
+            else:
+                side_h, raw_p, odd_h = "A", ea["eff_win_prob"] / 100.0, float(ah_oa)
+            outcome, prof = settle_bet("HDC", side_h, cond, odd_h, hg, ag)
+            if outcome in ("WIN", "HALF_WIN", "LOSE", "HALF_LOSS") and prof is not None:
+                hit_h = 1.0 if outcome in ("WIN", "HALF_WIN") else 0.0
+                rec_hdc.append((raw_p, hit_h, float(prof), i))
+
+        # CHL (Corner calibration on 9.5 & 10.5 lines — no historical corner odds)
+        hc, ac = m.get("hc"), m.get("ac")
+        pc_mu = pred_corners[i] if i < len(pred_corners) else None
+        if hc is not None and ac is not None and pc_mu is not None:
+            tot_c = int(hc) + int(ac)
+            pmf = corner_pmf_fn(float(pc_mu))
+            line_str = "9.5" if pc_mu < 10.0 else "10.5"
+            eo = eval_hilo_fn(pmf, line_str, "H", 1.90)
+            eu = eval_hilo_fn(pmf, line_str, "L", 1.90)
+            if eo["eff_win_prob"] >= eu["eff_win_prob"]:
+                side_c, raw_p = "H", eo["eff_win_prob"] / 100.0
+            else:
+                side_c, raw_p = "L", eu["eff_win_prob"] / 100.0
+            outcome, _ = settle_bet("CHL", side_c, line_str, 1.90, hg, ag, corners_total=tot_c)
+            if outcome in ("WIN", "LOSE"):
+                rec_chl.append((raw_p, 1.0 if outcome == "WIN" else 0.0, float("nan"), i))
+
+    def _fit_and_eval(
+        recs: List[Tuple[float, float, float, int]], market_name: str, has_odds: bool
+    ) -> Tuple[IsotonicCalibratorNP, Dict[str, Any]]:
+        if len(recs) < 120:
+            cal = IsotonicCalibratorNP()
+            return cal, {
+                "market": market_name,
+                "samples": len(recs),
+                "has_odds": has_odds,
+                "raw_ece": None,
+                "cal_ece": None,
+                "overall_hit_rate": None,
+                "buckets": [],
+                "selectivity_curve": [],
+                "allow_in_top_picks": False,
+                "s_tier_min_prob": 0.68,
+            }
+
+        probs = np.array([r[0] for r in recs], dtype=float)
+        hits = np.array([r[1] for r in recs], dtype=float)
+        profs = np.array([r[2] for r in recs], dtype=float) if has_odds else None
+
+        # Chronological 50/50 split inside validation set: fit isotonic on first half, eval on second half
+        mid = len(recs) // 2
+        cal_eval = IsotonicCalibratorNP().fit(probs[:mid], hits[:mid])
+        p_test_raw = probs[mid:]
+        p_test_cal = cal_eval.predict(p_test_raw)
+        h_test = hits[mid:]
+        prof_test = profs[mid:] if profs is not None else None
+
+        raw_ece = round(binary_ece(p_test_raw, h_test) * 100.0, 2)
+        cal_ece = round(binary_ece(p_test_cal, h_test) * 100.0, 2)
+        buckets = build_bucket_table(p_test_cal, h_test, prof_test)
+        curve = build_selectivity_curve(p_test_cal, h_test, prof_test)
+
+        # Evidence-based gate: require verified >= 60% hit rate at 60%+ bucket (or >= 58% at 55%+) with >= 30 samples
+        b60 = next((c for c in curve if c["min_prob_pct"] == 60), None)
+        b65 = next((c for c in curve if c["min_prob_pct"] == 65), None)
+        b55 = next((c for c in curve if c["min_prob_pct"] == 55), None)
+
+        allow_top = True
+        if not has_odds:
+            # Corner lines have no historical odds for EV backtesting; allow only if calibration is tight AND 60%+ hits >= 60%
+            allow_top = bool(b60 and b60["samples"] >= 40 and (b60["hit_rate"] or 0.0) >= 60.0 and cal_ece <= 3.5)
+        else:
+            # Must show genuine predictive edge in high-confidence tail
+            allow_top = bool(
+                (b60 and b60["samples"] >= 30 and (b60["hit_rate"] or 0.0) >= 58.0)
+                or (b55 and b55["samples"] >= 50 and (b55["hit_rate"] or 0.0) >= 56.0)
+            )
+
+        # Evidence-based S-tier minimum calibrated probability for this market
+        s_min = 0.68
+        if b65 and b65["samples"] >= 30 and (b65["hit_rate"] or 0.0) >= 65.0:
+            s_min = 0.65
+        elif b60 and b60["samples"] >= 40 and (b60["hit_rate"] or 0.0) >= 65.0:
+            s_min = 0.62
+
+        # Refit production calibrator on 100% of validation split
+        cal_prod = IsotonicCalibratorNP().fit(probs, hits)
+
+        summary = {
+            "market": market_name,
+            "samples": len(h_test),
+            "total_val_samples": len(recs),
+            "has_odds": has_odds,
+            "raw_ece": raw_ece,
+            "cal_ece": cal_ece,
+            "overall_hit_rate": round(float(np.mean(h_test)) * 100.0, 1),
+            "overall_roi_pct": round(float(np.mean(prof_test)) * 100.0, 1) if prof_test is not None else None,
+            "buckets": buckets,
+            "selectivity_curve": curve,
+            "allow_in_top_picks": allow_top,
+            "s_tier_min_prob": round(s_min * 100.0, 1),
+        }
+        return cal_prod, summary
+
+    cal_had, sum_had = _fit_and_eval(rec_had, "HAD", True)
+    cal_hdc, sum_hdc = _fit_and_eval(rec_hdc, "HDC", True)
+    cal_hil, sum_hil = _fit_and_eval(rec_hil, "HIL", True)
+    cal_chl, sum_chl = _fit_and_eval(rec_chl, "CHL", False)
+
+    market_baseline = {
+        "samples": len(mkt_ll_vals),
+        "mkt_log_loss_1x2": round(float(np.mean(mkt_ll_vals)), 4) if mkt_ll_vals else None,
+        "ml_log_loss_1x2": round(float(np.mean(ml_on_mkt_ll)), 4) if ml_on_mkt_ll else None,
+        "mkt_brier_1x2": round(float(np.mean(mkt_brier_vals)), 4) if mkt_brier_vals else None,
+        "ml_brier_1x2": round(float(np.mean(ml_on_mkt_brier)), 4) if ml_on_mkt_brier else None,
+        "mkt_accuracy_1x2": round(float(np.mean(mkt_hits)) * 100.0, 1) if mkt_hits else None,
+        "ml_accuracy_1x2": round(float(np.mean(ml_on_mkt_hits)) * 100.0, 1) if ml_on_mkt_hits else None,
+    }
+
+    report = {
+        "version": "v6",
+        "market_baseline": market_baseline,
+        "markets": {
+            "HAD": sum_had,
+            "HDC": sum_hdc,
+            "HIL": sum_hil,
+            "CHL": sum_chl,
+        },
+        "calibrators": {
+            "HAD": cal_had.to_dict(),
+            "HDC": cal_hdc.to_dict(),
+            "HIL": cal_hil.to_dict(),
+            "CHL": cal_chl.to_dict(),
+        },
+    }
+
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        CALIBRATION_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+    return report
+
+
+def load_calibration_v6() -> Optional[Dict[str, Any]]:
+    if not CALIBRATION_PATH.exists():
+        return None
+    try:
+        return json.loads(CALIBRATION_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return None

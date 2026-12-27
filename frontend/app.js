@@ -211,7 +211,7 @@ function renderStateBox(title, desc, actionLabel = "", actionId = "") {
 
 function updateStatusBanner() {
   const updTime = fmtHktTime(state.snapshotFetchedAt);
-  els.statusLine.textContent = updTime ? `v5 · 更新：${updTime}` : "v5";
+  els.statusLine.textContent = updTime ? `v6 · 更新：${updTime}` : "v6";
 }
 
 async function fetchStaticSnapshot() {
@@ -243,7 +243,7 @@ async function fetchMatches(refresh = false) {
     renderLeaguePills();
     renderMatchList();
   } catch (err) {
-    els.statusLine.textContent = "v5 · 連線失敗";
+    els.statusLine.textContent = "v6 · 連線失敗";
     els.matchList.innerHTML = renderStateBox(
       "無法讀取即時賽事",
       err.message || "請檢查網絡連線後再試。",
@@ -419,14 +419,14 @@ async function showTopPicks() {
 
     if (!freshPicks.length) {
       els.contentPane.innerHTML = renderStateBox(
-        "暫無未開波精選場次",
-        "目前清單中嘅精選賽事已過開波時間，請按「更新數據」拉取最新賽程，或前往球賽列表查看進行中賽事。",
-        "更新數據",
-        "reloadTopPicksBtn"
+        "今日暫無達標精選（寧缺勿濫）",
+        `已掃描 ${upcomingCount} 場未開波賽事，但未有場次同時通過校準勝率（>= 56%）與正值搏率門檻。建議保留本金，或到「揀球賽」查看個別賽事數據。`,
+        "查看全部球賽",
+        "gotoMatchesBtn"
       );
-      document.getElementById("reloadTopPicksBtn")?.addEventListener("click", async () => {
-        await fetchMatches(true);
-        await showTopPicks();
+      document.getElementById("gotoMatchesBtn")?.addEventListener("click", () => {
+        state.activeView = "matches";
+        syncNavState("matches");
       });
       return;
     }
@@ -634,6 +634,83 @@ async function showTracker() {
     }
 
     const mInfo = state.modelInfo || {};
+    const bt = (IS_LOCAL_API ? tr.backtest : state.staticSnapshot?.backtest) || {
+      market_baseline: mInfo.market_baseline,
+      markets: mInfo.backtest_markets,
+    };
+    const mktBase = bt?.market_baseline || null;
+    const btMarkets = bt?.markets || null;
+
+    const mkNames = { HAD: "主客和 (HAD)", HDC: "讓球盤 (HDC)", HIL: "入球大細 2.5 (HIL)", CHL: "角球大細 (CHL)" };
+    const btRowsHtml = btMarkets
+      ? ["HAD", "HDC", "HIL", "CHL"]
+          .map((mk) => {
+            const r = btMarkets[mk];
+            if (!r) return "";
+            const b60 = (r.selectivity_curve || []).find((x) => x.min_prob_pct === 60);
+            const b60Txt = b60 && b60.samples > 0 ? `${b60.hit_rate}% (${b60.samples}場)` : "樣本不足";
+            const eceTxt = r.cal_ece !== null && r.cal_ece !== undefined ? `${r.cal_ece}%` : "-";
+            const statusTag = r.allow_in_top_picks
+              ? `<span class="tag tag-accent">獲准推介</span>`
+              : `<span class="tag">僅供參考</span>`;
+            const note = r.has_odds ? "" : `<br><span style="font-size:11px;color:var(--text-muted)">無歷史賠率，只計校準</span>`;
+            return `<tr>
+              <td><strong>${esc(mkNames[mk] || mk)}</strong>${note}</td>
+              <td class="is-num">${(r.samples || 0).toLocaleString()}</td>
+              <td class="is-num">${r.overall_hit_rate !== null && r.overall_hit_rate !== undefined ? `${r.overall_hit_rate}%` : "-"}</td>
+              <td class="is-num">${b60Txt}</td>
+              <td class="is-num">${eceTxt}</td>
+              <td class="is-num">${statusTag}</td>
+            </tr>`;
+          })
+          .join("")
+      : "";
+
+    const backtestSectionHtml = btRowsHtml
+      ? `<section class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">各玩法樣本外歷史回測（Isotonic 校準後）</h3>
+            <span class="tag">獨立測試集驗證</span>
+          </div>
+          ${
+            mktBase && mktBase.mkt_log_loss_1x2
+              ? `<div class="kpi-row" style="margin-bottom:16px">
+                  <div class="kpi-cell">
+                    <div class="kpi-label">ML v6 Log-Loss</div>
+                    <div class="kpi-value is-accent">${mktBase.ml_log_loss_1x2}</div>
+                  </div>
+                  <div class="kpi-cell">
+                    <div class="kpi-label">淨賠率基準 Log-Loss</div>
+                    <div class="kpi-value">${mktBase.mkt_log_loss_1x2}</div>
+                  </div>
+                  <div class="kpi-cell">
+                    <div class="kpi-label">ML vs 淨賠率命中率</div>
+                    <div class="kpi-value">${mktBase.ml_accuracy_1x2}% / ${mktBase.mkt_accuracy_1x2}%</div>
+                  </div>
+                  <div class="kpi-cell">
+                    <div class="kpi-label">對比樣本數</div>
+                    <div class="kpi-value">${(mktBase.samples || 0).toLocaleString()}</div>
+                  </div>
+                </div>`
+              : ""
+          }
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>玩法</th>
+                  <th class="is-num">測試場數</th>
+                  <th class="is-num">整體命中率</th>
+                  <th class="is-num">校準 >= 60% 命中率</th>
+                  <th class="is-num">校準誤差 ECE</th>
+                  <th class="is-num">推介資格</th>
+                </tr>
+              </thead>
+              <tbody>${btRowsHtml}</tbody>
+            </table>
+          </div>
+        </section>`
+      : "";
     const profitCls = tr.total_profit > 0 ? "is-accent" : tr.total_profit < 0 ? "is-danger" : "";
     const profitSign = tr.total_profit > 0 ? "+" : "";
     const roiStr = tr.roi_pct !== null && tr.roi_pct !== undefined ? `${tr.roi_pct > 0 ? "+" : ""}${tr.roi_pct}%` : "待開獎";
@@ -752,6 +829,8 @@ async function showTracker() {
           </div>
         </div>
       </section>
+
+      ${backtestSectionHtml}
 
       ${marketTableHtml}
 

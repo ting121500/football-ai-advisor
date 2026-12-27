@@ -147,8 +147,9 @@ async def export_all() -> Dict[str, Any]:
             continue
 
     top_pick_candidates.sort(key=lambda x: x["rank_score"], reverse=True)
+    # Strict Mode C (寧缺勿濫): only export qualified S/A picks; 0 picks if none meet calibrated bar
     qualified_picks = [x for x in top_pick_candidates if x["sniper_tier"]["tier"] != "NO_BET"]
-    export_picks = (qualified_picks if len(qualified_picks) >= 4 else top_pick_candidates)[:20]
+    export_picks = qualified_picks[:20]
 
     # Lock pre-match S/A tier picks into the immutable live verification ledger
     recorded_now = pred_tracker.record_picks(qualified_picks, now_ts=now)
@@ -183,7 +184,12 @@ async def export_all() -> Dict[str, Any]:
             "odds": {"HAD": m["odds"].get("HAD")},
         })
 
-    # Export top 20 upcoming picks so client-side real-time filter still has 8 fresh picks between cloud syncs
+    bt_public = {
+        "market_baseline": (predictor.backtest_report or {}).get("market_baseline"),
+        "markets": (predictor.backtest_report or {}).get("markets"),
+    }
+
+    # Export top 20 qualified upcoming picks (Mode C: may be 0 if none meet threshold)
     snapshot = {
         "mode": "cloud_static",
         "source": res["source"],
@@ -192,6 +198,7 @@ async def export_all() -> Dict[str, Any]:
         "leagues": leagues_sorted,
         "matches": compact_matches,
         "model": metrics,
+        "backtest": bt_public,
         "top_picks": {
             "count": len(export_picks),
             "total_scanned": len(upcoming),

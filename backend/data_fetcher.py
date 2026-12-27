@@ -248,8 +248,19 @@ def get_dynamic_fd_seasons(num_seasons: int = 6) -> List[str]:
     return seasons
 
 
-FD_SEASONS = get_dynamic_fd_seasons(6)
+FD_SEASONS = get_dynamic_fd_seasons(8)
 FD_EXTRA_LEAGUES = ["JPN", "USA", "BRA", "DNK", "AUT", "SWZ", "SWE", "NOR", "POL"]
+
+# Phase C: ESPN 2-season historical results for leagues uncovered by football-data.co.uk
+ESPN_HISTORY_LEAGUES = {
+    "KSA": "ksa.1",
+    "TL1": "tha.1",
+    "AD1": "aus.1",
+    "CSL": "chn.1",
+    "ACL": "afc.champions",
+    "AFCC": "afc.cup",
+    "AD1W": "aus.w.1",
+}
 
 # HKJC tournament code -> football-data.co.uk league code (for league-scoped historical matching)
 HKJC_TO_FD_LEAGUE = {
@@ -708,6 +719,7 @@ class FootballDataHub:
         self._hkjc_error: Optional[str] = None
 
         self.historical_matches: List[Dict[str, Any]] = []
+        self.espn_historical_matches: List[Dict[str, Any]] = []
         self.espn_standings: Dict[str, Dict[str, Any]] = {}
         self.espn_standings_by_league: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.espn_womens_standings: Dict[str, Dict[str, Any]] = {}
@@ -724,6 +736,7 @@ class FootballDataHub:
             await asyncio.gather(
                 self.load_historical_data(),
                 self.load_espn_standings(),
+                self.load_espn_history(),
                 self.get_hkjc_matches(force=True),
             )
             # Hydrate ESPN recent 5-match form for active matches in leagues without football-data history
@@ -870,7 +883,7 @@ class FootballDataHub:
             }
 
     async def load_historical_data(self, max_age_hours: float = 24.0) -> int:
-        cache_file = CACHE_DIR / "fd_historical_v3.json.gz"
+        cache_file = CACHE_DIR / "fd_historical_v4.json.gz"
         if cache_file.exists():
             age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
             if age_hours < max_age_hours:
@@ -884,7 +897,7 @@ class FootballDataHub:
 
         sem = asyncio.Semaphore(16)
         tasks = []
-        active_seasons = get_dynamic_fd_seasons(6)
+        active_seasons = get_dynamic_fd_seasons(8)
         async with httpx.AsyncClient(timeout=22.0, follow_redirects=True) as client:
             for season in active_seasons:
                 for league in FD_LEAGUES:
@@ -910,6 +923,13 @@ class FootballDataHub:
             except Exception:
                 pass
         return len(all_rows)
+
+    @staticmethod
+    def _first_valid(*vals: Optional[float]) -> Optional[float]:
+        for v in vals:
+            if v is not None:
+                return v
+        return None
 
     async def _fetch_fd_csv(
         self,
@@ -946,36 +966,80 @@ class FootballDataHub:
                     else:
                         iso_date = date_str
 
-                    if extra and iso_date < "2021-07-01":
+                    if extra and iso_date < "2019-07-01":
                         continue
 
-                    oh = (
-                        _parse_float(row.get("PSH"))
-                        or _parse_float(row.get("B365H"))
-                        or _parse_float(row.get("AvgH"))
-                        or _parse_float(row.get("PH"))
+                    # Phase A: include closing odds fallbacks (PSCH/AvgCH/B365CH) for extra leagues
+                    oh = self._first_valid(
+                        _parse_float(row.get("PSH")),
+                        _parse_float(row.get("B365H")),
+                        _parse_float(row.get("AvgH")),
+                        _parse_float(row.get("PH")),
+                        _parse_float(row.get("PSCH")),
+                        _parse_float(row.get("AvgCH")),
+                        _parse_float(row.get("B365CH")),
+                        _parse_float(row.get("MaxCH")),
+                        _parse_float(row.get("MaxH")),
                     )
-                    od = (
-                        _parse_float(row.get("PSD"))
-                        or _parse_float(row.get("B365D"))
-                        or _parse_float(row.get("AvgD"))
-                        or _parse_float(row.get("PD"))
+                    od = self._first_valid(
+                        _parse_float(row.get("PSD")),
+                        _parse_float(row.get("B365D")),
+                        _parse_float(row.get("AvgD")),
+                        _parse_float(row.get("PD")),
+                        _parse_float(row.get("PSCD")),
+                        _parse_float(row.get("AvgCD")),
+                        _parse_float(row.get("B365CD")),
+                        _parse_float(row.get("MaxCD")),
+                        _parse_float(row.get("MaxD")),
                     )
-                    oa = (
-                        _parse_float(row.get("PSA"))
-                        or _parse_float(row.get("B365A"))
-                        or _parse_float(row.get("AvgA"))
-                        or _parse_float(row.get("PA"))
+                    oa = self._first_valid(
+                        _parse_float(row.get("PSA")),
+                        _parse_float(row.get("B365A")),
+                        _parse_float(row.get("AvgA")),
+                        _parse_float(row.get("PA")),
+                        _parse_float(row.get("PSCA")),
+                        _parse_float(row.get("AvgCA")),
+                        _parse_float(row.get("B365CA")),
+                        _parse_float(row.get("MaxCA")),
+                        _parse_float(row.get("MaxA")),
                     )
-                    o_over = (
-                        _parse_float(row.get("P>2.5"))
-                        or _parse_float(row.get("B365>2.5"))
-                        or _parse_float(row.get("Avg>2.5"))
+                    o_over = self._first_valid(
+                        _parse_float(row.get("P>2.5")),
+                        _parse_float(row.get("B365>2.5")),
+                        _parse_float(row.get("Avg>2.5")),
+                        _parse_float(row.get("PC>2.5")),
+                        _parse_float(row.get("AvgC>2.5")),
+                        _parse_float(row.get("B365C>2.5")),
                     )
-                    o_under = (
-                        _parse_float(row.get("P<2.5"))
-                        or _parse_float(row.get("B365<2.5"))
-                        or _parse_float(row.get("Avg<2.5"))
+                    o_under = self._first_valid(
+                        _parse_float(row.get("P<2.5")),
+                        _parse_float(row.get("B365<2.5")),
+                        _parse_float(row.get("Avg<2.5")),
+                        _parse_float(row.get("PC<2.5")),
+                        _parse_float(row.get("AvgC<2.5")),
+                        _parse_float(row.get("B365C<2.5")),
+                    )
+
+                    # Phase A: parse Asian Handicap line & odds (0.0 is valid, so use _first_valid!)
+                    ah_line = self._first_valid(
+                        _parse_float(row.get("AHh")),
+                        _parse_float(row.get("AHCh")),
+                    )
+                    ah_oh = self._first_valid(
+                        _parse_float(row.get("PAHH")),
+                        _parse_float(row.get("AvgAHH")),
+                        _parse_float(row.get("B365AHH")),
+                        _parse_float(row.get("PCAHH")),
+                        _parse_float(row.get("AvgCAHH")),
+                        _parse_float(row.get("B365CAHH")),
+                    )
+                    ah_oa = self._first_valid(
+                        _parse_float(row.get("PAHA")),
+                        _parse_float(row.get("AvgAHA")),
+                        _parse_float(row.get("B365AHA")),
+                        _parse_float(row.get("PCAHA")),
+                        _parse_float(row.get("AvgCAHA")),
+                        _parse_float(row.get("B365CAHA")),
                     )
 
                     hthg = _parse_float(row.get("HTHG"))
@@ -1014,10 +1078,101 @@ class FootballDataHub:
                         "oa": oa,
                         "oo": o_over,
                         "ou": o_under,
+                        "ah_line": ah_line,
+                        "ah_oh": ah_oh,
+                        "ah_oa": ah_oa,
                     })
                 return rows
             except Exception:
                 return []
+
+    async def load_espn_history(self, max_age_hours: float = 24.0, days_back: int = 720) -> int:
+        """Phase C: Fetch last 2 seasons of completed results for Asian/Middle East leagues via ESPN scoreboard."""
+        cache_file = CACHE_DIR / "espn_history_v6.json.gz"
+        if cache_file.exists():
+            age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
+            if age_hours < max_age_hours:
+                try:
+                    with gzip.open(cache_file, "rt", encoding="utf-8") as f:
+                        self.espn_historical_matches = json.load(f)
+                    if len(self.espn_historical_matches) > 200:
+                        return len(self.espn_historical_matches)
+                except Exception:
+                    pass
+
+        now_dt = datetime.now(timezone.utc)
+        years = [now_dt.year - 1, now_dt.year]
+        sem = asyncio.Semaphore(12)
+
+        async def _fetch_year(client: httpx.AsyncClient, lg_code: str, slug: str, yr: int) -> List[Dict[str, Any]]:
+            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={yr}&limit=500"
+            is_w = lg_code.endswith("W")
+            async with sem:
+                try:
+                    r = await client.get(url)
+                    if r.status_code != 200:
+                        return []
+                    out = []
+                    for ev in (r.json().get("events") or []):
+                        comp = (ev.get("competitions") or [{}])[0]
+                        st = ((comp.get("status") or {}).get("type") or {})
+                        if not st.get("completed"):
+                            continue
+                        comps = comp.get("competitors") or []
+                        h_c = next((c for c in comps if c.get("homeAway") == "home"), None)
+                        a_c = next((c for c in comps if c.get("homeAway") == "away"), None)
+                        if not h_c or not a_c:
+                            continue
+                        hg = _parse_float(h_c.get("score"))
+                        ag = _parse_float(a_c.get("score"))
+                        if hg is None or ag is None:
+                            continue
+                        h_name = (h_c.get("team") or {}).get("displayName") or ""
+                        a_name = (a_c.get("team") or {}).get("displayName") or ""
+                        iso_d = (ev.get("date") or "")[:10]
+                        if not h_name or not a_name or len(iso_d) != 10:
+                            continue
+                        out.append({
+                            "id": str(ev.get("id") or f"{lg_code}:{iso_d}:{h_name}:{a_name}"),
+                            "league": lg_code,
+                            "iso_date": iso_d,
+                            "home": h_name,
+                            "away": a_name,
+                            "home_norm": normalize_team_name(h_name),
+                            "away_norm": normalize_team_name(a_name),
+                            "fthg": int(hg),
+                            "ftag": int(ag),
+                            "is_womens": is_w,
+                        })
+                    return out
+                except Exception:
+                    return []
+
+        tasks = []
+        async with httpx.AsyncClient(timeout=18.0, follow_redirects=True) as client:
+            for lg_code, slug in ESPN_HISTORY_LEAGUES.items():
+                for yr in years:
+                    tasks.append(_fetch_year(client, lg_code, slug, yr))
+            res_list = await asyncio.gather(*tasks, return_exceptions=True)
+
+        seen_ids = set()
+        merged: List[Dict[str, Any]] = []
+        for res in res_list:
+            if isinstance(res, list):
+                for row in res:
+                    if row["id"] not in seen_ids:
+                        seen_ids.add(row["id"])
+                        merged.append(row)
+
+        merged.sort(key=lambda r: r["iso_date"])
+        self.espn_historical_matches = merged
+        if merged:
+            try:
+                with gzip.open(cache_file, "wt", encoding="utf-8") as f:
+                    json.dump(merged, f, separators=(",", ":"))
+            except Exception:
+                pass
+        return len(merged)
 
     async def load_espn_standings(self, max_age_hours: float = 6.0) -> int:
         cache_file = CACHE_DIR / "espn_standings_v4.json"

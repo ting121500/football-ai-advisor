@@ -23,6 +23,7 @@ import numpy as np
 from scipy.optimize import minimize, minimize_scalar
 from scipy.stats import nbinom, poisson
 
+from .backtest import IsotonicCalibratorNP, load_calibration_v6, run_multi_market_backtest
 from .data_fetcher import (
     CACHE_DIR,
     HKJC_TO_FD_LEAGUE,
@@ -35,8 +36,8 @@ from .data_fetcher import (
 MAX_GOALS = 8
 MAX_HALF_GOALS = 5
 MAX_CORNERS = 26
-MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v5.npz"
-MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v5.json"
+MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v6.npz"
+MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v6.json"
 
 FEATURE_NAMES = (
     "elo_diff", "ppg3_diff", "ppg5_diff", "ppg10_diff", "sos_ppg5_diff",
@@ -47,10 +48,10 @@ FEATURE_NAMES = (
     "recent_corn_tot", "shots_for_tot", "rel_att_h_def_a", "rel_att_a_def_h",
     "lg_tot", "lg_draw", "lg_hwin", "logit_h_d", "logit_a_d", "logit_h_a",
     "elo_vs_mkt_h", "dc_vs_mkt_h", "abs_logit_gap", "mp_o25", "dc_vs_mkt_o25",
-    "recent_btts", "shot_conv_diff",
+    "recent_btts", "shot_conv_diff", "pi_diff", "pi_overall_diff",
 )
-# Core market, Elo, expected goals, and league baseline features protected from pruning
-PROTECTED_1X2_FEATURES = {0, 2, 17, 18, 19, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39}
+# Core market, Elo, expected goals, Pi-ratings, and league baseline features protected from pruning
+PROTECTED_1X2_FEATURES = {0, 2, 17, 18, 19, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 42}
 FAV_REGIME_THRESHOLD = 0.52
 
 HFT_LABELS_CH = {
@@ -828,6 +829,9 @@ def compute_hft_matrix(
 class TeamRatingState:
     def __init__(self) -> None:
         self.elo: Dict[str, float] = defaultdict(lambda: 1500.0)
+        # Phase D: Pi-ratings (Constantinou & Fenton) tracking venue-specific goal-diff strength
+        self.pi_home: Dict[str, float] = defaultdict(float)
+        self.pi_away: Dict[str, float] = defaultdict(float)
         self.att_home: Dict[str, float] = defaultdict(lambda: 1.42)
         self.def_home: Dict[str, float] = defaultdict(lambda: 1.10)
         self.att_away: Dict[str, float] = defaultdict(lambda: 1.15)
@@ -1027,6 +1031,8 @@ class TeamRatingState:
             dc_vs_mkt_o25,                          # 39
             0.5 * (h5["btts"] + a5["btts"]),        # 40
             shot_conv_diff,                         # 41
+            self.pi_home[h_key] - self.pi_away[a_key],  # 42 (venue-specific Pi-rating diff)
+            0.5 * (self.pi_home[h_key] + self.pi_away[h_key]) - 0.5 * (self.pi_home[a_key] + self.pi_away[a_key]),  # 43
         ], dtype=float)
         return feats, dc_prior
 
@@ -1115,6 +1121,18 @@ class TeamRatingState:
         self.elo[h] += delta
         self.elo[a] -= delta
 
+        # Phase D: Pi-ratings update (c=3.0, lambda=0.035, gamma=0.70)
+        pih = self.pi_home[h]
+        pia = self.pi_away[a]
+        exp_gd_h = (10.0 ** (abs(pih) / 3.0) - 1.0) * (1.0 if pih >= 0 else -1.0)
+        exp_gd_a = (10.0 ** (abs(pia) / 3.0) - 1.0) * (1.0 if pia >= 0 else -1.0)
+        pi_err = (hg - ag) - (exp_gd_h - exp_gd_a)
+        psi = 3.0 * math.log10(1.0 + abs(pi_err)) * (1.0 if pi_err >= 0 else -1.0)
+        self.pi_home[h] += 0.035 * psi
+        self.pi_away[h] += 0.035 * 0.70 * psi
+        self.pi_away[a] -= 0.035 * psi
+        self.pi_home[a] -= 0.035 * 0.70 * psi
+
         pts_h = 3 if hg > ag else (1 if hg == ag else 0)
         pts_a = 3 if ag > hg else (1 if hg == ag else 0)
         ht_pts_h = (3 if hthg > htag else (1 if hthg == htag else 0)) if (hthg is not None and htag is not None) else 1
@@ -1173,10 +1191,13 @@ class FootballPredictorEngine:
     def __init__(self, hub: FootballDataHub) -> None:
         self.hub = hub
         self.state = TeamRatingState()
+        self.espn_state = TeamRatingState()  # Phase C: ESPN 2-season Asian/Middle East history
         self.scaler: Optional[StandardScalerNP] = None
         self.scaler_1x2: Optional[StandardScalerNP] = None
         self.scaler_inter: Optional[StandardScalerNP] = None
         self.active_mask_1x2: np.ndarray = np.ones(len(FEATURE_NAMES), dtype=bool)
+        self.calibrators: Dict[str, IsotonicCalibratorNP] = {}
+        self.backtest_report: Dict[str, Any] = {}
 
         # 6-Model 1X2 Regime-Specialized Stacking Ensemble
         self.m1_lr: Optional[SoftmaxLogisticModel] = None
@@ -1216,7 +1237,38 @@ class FootballPredictorEngine:
         self.metrics: Dict[str, Any] = {}
         self._ready = False
 
+    def _build_espn_history_state(self) -> None:
+        """Phase C: Build chronological Elo/Pi/attack/defense state from ESPN 2-season Asian/Middle East matches."""
+        est = TeamRatingState()
+        for m in self.hub.espn_historical_matches:
+            pref = "w:" if m.get("is_womens") else ""
+            rec = {
+                "league": m.get("league") or "ESPN",
+                "iso_date": m["iso_date"],
+                "home": m["home"],
+                "away": m["away"],
+                "home_norm": pref + m["home_norm"],
+                "away_norm": pref + m["away_norm"],
+                "fthg": m["fthg"],
+                "ftag": m["ftag"],
+            }
+            est.update(rec)
+        self.espn_state = est
+
+    def _load_calibrators_from_report(self, report: Optional[Dict[str, Any]]) -> None:
+        if not report:
+            self.backtest_report = {}
+            self.calibrators = {}
+            return
+        self.backtest_report = report
+        cals = report.get("calibrators") or {}
+        self.calibrators = {
+            mk: IsotonicCalibratorNP.from_dict(cals.get(mk))
+            for mk in ("HAD", "HDC", "HIL", "CHL")
+        }
+
     def train_or_load(self) -> Dict[str, Any]:
+        self._build_espn_history_state()
         matches = self.hub.historical_matches
         if not matches:
             self._ready = True
@@ -1226,6 +1278,7 @@ class FootballPredictorEngine:
         state = TeamRatingState()
         X_rows: List[np.ndarray] = []
         DC_rows: List[np.ndarray] = []
+        sample_matches: List[Dict[str, Any]] = []
         y_1x2: List[int] = []
         y_ou: List[int] = []
         y_btts: List[int] = []
@@ -1244,6 +1297,7 @@ class FootballPredictorEngine:
                 )
                 X_rows.append(feats)
                 DC_rows.append(dc_p)
+                sample_matches.append(m)
                 hg, ag = m["fthg"], m["ftag"]
                 y_1x2.append(0 if hg > ag else (1 if hg == ag else 2))
                 y_ou.append(1 if (hg + ag) >= 3 else 0)
@@ -1269,7 +1323,9 @@ class FootballPredictorEngine:
                     meta = json.load(f)
                 if meta.get("n_samples") == n_samples and n_samples > 500:
                     self._load_weights(np.load(MODEL_CACHE_PATH), meta)
+                    self._load_calibrators_from_report(load_calibration_v6())
                     self.metrics["espn_teams_tracked"] = len(self.hub.espn_standings) + len(self.hub.espn_womens_standings)
+                    self.metrics["espn_history_matches"] = len(self.hub.espn_historical_matches)
                     self._ready = True
                     return self.metrics
             except Exception:
@@ -1489,6 +1545,7 @@ class FootballPredictorEngine:
 
         # Corner Total Regression
         corn_mae = 0.0
+        val_corn_preds: List[Optional[float]] = [None] * len(X_val_full)
         if len(X_corn) >= 300:
             Xc_s = self.scaler.transform(np.vstack(X_corn))
             yc_arr = np.array(y_corn, dtype=float)
@@ -1497,9 +1554,30 @@ class FootballPredictorEngine:
             c_val = RidgeRegressorNP(l2=60.0).fit(Xc_s[:sp_c], yc_arr[:sp_c], w_c[:sp_c])
             corn_mae = float(np.mean(np.abs(c_val.predict(Xc_s[sp_c:]) - yc_arr[sp_c:])))
             self.corn_reg = RidgeRegressorNP(l2=60.0).fit(Xc_s, yc_arr, w_c)
+            # Predict corners on chronological validation split using c_val (zero leakage)
+            c_val_full = c_val.predict(sc_val.transform(X[split:]))
+            val_corn_preds = [float(np.clip(v, 6.5, 14.5)) for v in c_val_full]
+
+        # Phase B: Multi-Market Out-of-Sample Backtest + PAV Isotonic Calibration (HAD/HDC/HIL/CHL)
+        val_matches = sample_matches[split:]
+        val_exp_goals = X[split:][:, 17:19]  # (exp_hg, exp_ag)
+        bt_report = run_multi_market_backtest(
+            val_matches=val_matches,
+            cal_1x2=cal_val_1x2,
+            cal_ou25=cal_val_ou[:, 1],
+            exp_goals=val_exp_goals,
+            pred_corners=val_corn_preds,
+            devig_fn=devig_odds,
+            dc_matrix_fn=dixon_coles_matrix,
+            cal_matrix_fn=calibrate_matrix_to_probs,
+            eval_ah_fn=evaluate_asian_handicap,
+            corner_pmf_fn=corner_nbinom_pmf,
+            eval_hilo_fn=evaluate_hilo_dist,
+        )
+        self._load_calibrators_from_report(bt_report)
 
         self.metrics = {
-            "status": "trained_v5",
+            "status": "trained_v6",
             "ensemble_models": 6,
             "wf_cv_folds": 5,
             "wf_cv_log_loss_1x2": round(wf_cv_ll_1x2, 4),
@@ -1507,6 +1585,7 @@ class FootballPredictorEngine:
             "active_1x2_features": int(np.sum(self.active_mask_1x2)),
             "dropped_features": dropped_features,
             "total_historical_matches": len(matches),
+            "espn_history_matches": len(self.hub.espn_historical_matches),
             "training_samples": n_samples,
             "validation_samples": len(X_val_full),
             "val_accuracy_1x2": round(acc_1x2 * 100.0, 1),
@@ -1517,6 +1596,8 @@ class FootballPredictorEngine:
             "val_log_loss_1x2": round(ll_1x2, 4),
             "val_brier_1x2": round(brier_1x2, 4),
             "val_ece_1x2": round(ece_1x2 * 100.0, 2),
+            "market_baseline": bt_report.get("market_baseline"),
+            "backtest_markets": bt_report.get("markets"),
             "val_accuracy_ou25": round(acc_ou * 100.0, 1),
             "val_log_loss_ou25": round(ll_ou, 4),
             "val_accuracy_btts": round(acc_btts * 100.0, 1),
@@ -1700,8 +1781,41 @@ class FootballPredictorEngine:
             return best_team_match(team_en, list(self.state.matches_played.keys()), min_score=0.86)
         return None
 
+    def _resolve_espn_hist_team(self, team_en: str, tourn_code: str, is_womens: bool) -> Optional[str]:
+        """Phase C: League-scoped matcher against ESPN 2-season Asian/Middle East history."""
+        if not self.espn_state.matches_played:
+            return None
+        pref = "w:" if is_womens else ""
+        # Match within same league first
+        lg_teams = self.espn_state.league_teams.get(tourn_code)
+        if lg_teams:
+            stripped = {k[len(pref):]: k for k in lg_teams if k.startswith(pref)}
+            m = best_team_match(team_en, list(stripped.keys()), min_score=0.76)
+            if m:
+                return stripped[m]
+        # Fallback across same-gender ESPN history (e.g., ACL/AFCC teams from KSA/TL1/AD1/CSL)
+        pool = {
+            k[len(pref):]: k
+            for k in self.espn_state.matches_played.keys()
+            if (k.startswith("w:") if is_womens else not k.startswith("w:"))
+        }
+        m = best_team_match(team_en, list(pool.keys()), min_score=0.82)
+        return pool[m] if m else None
+
+    def _market_allowed_for_picks(self, market: str) -> bool:
+        bt_mk = (self.backtest_report.get("markets") or {}).get(market)
+        if not bt_mk:
+            return market in ("HAD", "HDC", "HIL")
+        return bool(bt_mk.get("allow_in_top_picks", False))
+
+    def _calibrate_prob(self, market: str, prob_01: float) -> float:
+        cal = self.calibrators.get(market)
+        if cal and len(cal.x_knots) >= 2:
+            return cal.predict_one(prob_01)
+        return float(np.clip(prob_01, 0.02, 0.98))
+
     # -----------------------------------------------------------------------
-    # Analyze a Single Live Match (All 7 Markets + Regime ML v5 + Sniper Tier)
+    # Analyze a Single Live Match (All 7 Markets + Calibrated ML v6 + Mode C)
     # -----------------------------------------------------------------------
 
     def analyze_match(
@@ -1729,6 +1843,8 @@ class FootballPredictorEngine:
 
         h_hist = self._resolve_hist_team(home_en, tourn_code, is_womens)
         a_hist = self._resolve_hist_team(away_en, tourn_code, is_womens)
+        h_espn_hist = None if (h_hist and a_hist) else self._resolve_espn_hist_team(home_en, tourn_code, is_womens)
+        a_espn_hist = None if (h_hist and a_hist) else self._resolve_espn_hist_team(away_en, tourn_code, is_womens)
         h_espn = self.hub.lookup_espn_standing(home_en, tourn_code, is_womens=is_womens)
         a_espn = self.hub.lookup_espn_standing(away_en, tourn_code, is_womens=is_womens)
 
@@ -1736,6 +1852,12 @@ class FootballPredictorEngine:
             h_hist and a_hist
             and self.state.matches_played[h_hist] >= 5
             and self.state.matches_played[a_hist] >= 5
+        )
+        has_espn_hist = bool(
+            not has_full_hist
+            and h_espn_hist and a_espn_hist
+            and self.espn_state.matches_played[h_espn_hist] >= 4
+            and self.espn_state.matches_played[a_espn_hist] >= 4
         )
         has_espn = bool(h_espn and a_espn)
 
@@ -1772,7 +1894,7 @@ class FootballPredictorEngine:
 
         if has_full_hist:
             data_level = "full_ml"
-            data_badge = "6季大數據 + 6模型ML v5" if has_espn else "6季歷史數據 + 6模型ML v5"
+            data_badge = "8季大數據 + 6模型ML v6" if has_espn else "8季歷史數據 + 6模型ML v6"
             stat_lh = 0.52 * self.state.att_home[h_hist] + 0.48 * self.state.def_away[a_hist]
             stat_la = 0.52 * self.state.att_away[a_hist] + 0.48 * self.state.def_home[h_hist]
             if has_espn:
@@ -1780,6 +1902,16 @@ class FootballPredictorEngine:
                 espn_la = 0.5 * (a_espn["gf_pg"] * 0.92 + h_espn["ga_pg"] * 0.94)
                 stat_lh = 0.72 * stat_lh + 0.28 * espn_lh
                 stat_la = 0.72 * stat_la + 0.28 * espn_la
+        elif has_espn_hist:
+            data_level = "espn_history"
+            data_badge = "ESPN 2季賽果 + 泊松統計模型"
+            stat_lh = 0.52 * self.espn_state.att_home[h_espn_hist] + 0.48 * self.espn_state.def_away[a_espn_hist]
+            stat_la = 0.52 * self.espn_state.att_away[a_espn_hist] + 0.48 * self.espn_state.def_home[h_espn_hist]
+            if has_espn:
+                espn_lh = 0.5 * (h_espn["gf_pg"] * 1.08 + a_espn["ga_pg"] * 1.06)
+                espn_la = 0.5 * (a_espn["gf_pg"] * 0.92 + h_espn["ga_pg"] * 0.94)
+                stat_lh = 0.65 * stat_lh + 0.35 * espn_lh
+                stat_la = 0.65 * stat_la + 0.35 * espn_la
         elif has_espn:
             data_level = "espn_stats"
             data_badge = "即時聯賽積分 + 泊松入球模型"
@@ -1880,6 +2012,16 @@ class FootballPredictorEngine:
             final_o25 = 0.64 * ml_o25 + 0.16 * sp_o25 + 0.20 * mkt_o25
             blend_lh = 0.55 * stat_lh + 0.45 * mkt_lh
             blend_la = 0.55 * stat_la + 0.45 * mkt_la
+        elif data_level == "espn_history":
+            elo_diff_e = (self.espn_state.elo[h_espn_hist] - self.espn_state.elo[a_espn_hist]) / 400.0
+            nudge_e = float(np.clip(elo_diff_e * 0.05, -0.05, 0.05))
+            final_h = 0.48 * sp_h + 0.52 * mp_h + nudge_e
+            final_d = 0.48 * sp_d + 0.52 * mp_d
+            final_a = 0.48 * sp_a + 0.52 * mp_a - nudge_e
+            mkt_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
+            final_o25 = 0.48 * sp_o25 + 0.52 * mkt_o25
+            blend_lh = 0.48 * stat_lh + 0.52 * mkt_lh
+            blend_la = 0.48 * stat_la + 0.52 * mkt_la
         elif data_level == "espn_stats":
             ppg_diff = (h_espn["ppg"] - a_espn["ppg"]) if has_espn else 0.0
             final_h = 0.45 * sp_h + 0.55 * mp_h + np.clip(ppg_diff * 0.025, -0.04, 0.04)
@@ -1967,23 +2109,31 @@ class FootballPredictorEngine:
             exp_corners = 9.8
         corn_pmf = corner_nbinom_pmf(exp_corners)
 
-        # Evaluate All 7 Markets
+        # Evaluate All 7 Markets (with PAV Isotonic Calibration & Backtest Gating)
         candidates: List[Dict[str, Any]] = []
+        allow_had = self._market_allowed_for_picks("HAD")
+        allow_hdc = self._market_allowed_for_picks("HDC")
+        allow_hil = self._market_allowed_for_picks("HIL")
+        allow_chl = self._market_allowed_for_picks("CHL")
 
         had_analysis = []
         if had:
-            for code, label, prob in [("H", f"主勝 ({home_ch})", final_h), ("D", "和局", final_d), ("A", f"客勝 ({away_ch})", final_a)]:
+            raw_had = [("H", f"主勝 ({home_ch})", final_h), ("D", "和局", final_d), ("A", f"客勝 ({away_ch})", final_a)]
+            for code, label, prob in raw_had:
                 od = had.get(code)
                 if not od:
                     continue
-                ev = (prob * od - 1.0) * 100.0
+                cal_p = self._calibrate_prob("HAD", prob)
+                ev = (cal_p * od - 1.0) * 100.0
                 item = {
                     "market": "HAD", "market_ch": "主客和", "code": code, "main": True,
-                    "selection": label, "odds": od, "prob": round(prob * 100.0, 1),
-                    "fair_odds": round(1.0 / max(prob, 0.01), 2), "ev": round(ev, 1),
+                    "selection": label, "odds": od, "prob": round(cal_p * 100.0, 1),
+                    "raw_prob": round(prob * 100.0, 1),
+                    "fair_odds": round(1.0 / max(cal_p, 0.01), 2), "ev": round(ev, 1),
                 }
                 had_analysis.append(item)
-                candidates.append(item)
+                if allow_had:
+                    candidates.append(item)
 
         hdc_analysis = []
         for ln in (odds.get("HDC") or [])[:4]:
@@ -1991,15 +2141,20 @@ class FootballPredictorEngine:
             for side, team_name in [("H", home_ch), ("A", away_ch)]:
                 od = ln[side]
                 res = evaluate_asian_handicap(final_mat, cond, side, od)
+                raw_eff = res["eff_win_prob"] / 100.0
+                cal_eff = self._calibrate_prob("HDC", raw_eff)
+                push_p = res["push_prob"] / 100.0
+                cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 disp_cond = cond if side == "H" else _invert_handicap_str(cond)
                 item = {
                     "market": "HDC", "market_ch": "讓球", "line": cond, "main": ln.get("main", False),
                     "side": side, "selection": f"{team_name} ({disp_cond})",
-                    "odds": od, "prob": res["eff_win_prob"], "raw_win_prob": res["win_prob"],
-                    "push_prob": res["push_prob"], "fair_odds": res["fair_odds"], "ev": res["ev"],
+                    "odds": od, "prob": round(cal_eff * 100.0, 1), "raw_prob": res["eff_win_prob"],
+                    "raw_win_prob": res["win_prob"], "push_prob": res["push_prob"],
+                    "fair_odds": round(1.0 / max(cal_eff, 0.01), 2), "ev": round(cal_ev, 1),
                 }
                 hdc_analysis.append(item)
-                if ln.get("main") or abs(res["ev"]) < 25:
+                if allow_hdc and (ln.get("main") or abs(cal_ev) < 25):
                     candidates.append(item)
 
         hil_analysis = []
@@ -2008,14 +2163,19 @@ class FootballPredictorEngine:
             for side, side_ch in [("H", "大"), ("L", "細")]:
                 od = ln[side]
                 res = evaluate_hilo_dist(goal_tot_pmf, cond, side, od)
+                raw_eff = res["eff_win_prob"] / 100.0
+                cal_eff = self._calibrate_prob("HIL", raw_eff)
+                push_p = res["push_prob"] / 100.0
+                cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 item = {
                     "market": "HIL", "market_ch": "入球大細", "line": cond, "main": ln.get("main", False),
                     "side": side, "selection": f"入球{side_ch} ({cond}球)",
-                    "odds": od, "prob": res["eff_win_prob"], "raw_win_prob": res["win_prob"],
-                    "push_prob": res["push_prob"], "fair_odds": res["fair_odds"], "ev": res["ev"],
+                    "odds": od, "prob": round(cal_eff * 100.0, 1), "raw_prob": res["eff_win_prob"],
+                    "raw_win_prob": res["win_prob"], "push_prob": res["push_prob"],
+                    "fair_odds": round(1.0 / max(cal_eff, 0.01), 2), "ev": round(cal_ev, 1),
                 }
                 hil_analysis.append(item)
-                if ln.get("main") or abs(res["ev"]) < 25:
+                if allow_hil and (ln.get("main") or abs(cal_ev) < 25):
                     candidates.append(item)
 
         chl_analysis = []
@@ -2024,14 +2184,19 @@ class FootballPredictorEngine:
             for side, side_ch in [("H", "大"), ("L", "細")]:
                 od = ln[side]
                 res = evaluate_hilo_dist(corn_pmf, cond, side, od)
+                raw_eff = res["eff_win_prob"] / 100.0
+                cal_eff = self._calibrate_prob("CHL", raw_eff)
+                push_p = res["push_prob"] / 100.0
+                cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 item = {
                     "market": "CHL", "market_ch": "角球大細", "line": cond, "main": ln.get("main", False),
                     "side": side, "selection": f"角球{side_ch} ({cond}個)",
-                    "odds": od, "prob": res["eff_win_prob"], "raw_win_prob": res["win_prob"],
-                    "push_prob": res["push_prob"], "fair_odds": res["fair_odds"], "ev": res["ev"],
+                    "odds": od, "prob": round(cal_eff * 100.0, 1), "raw_prob": res["eff_win_prob"],
+                    "raw_win_prob": res["win_prob"], "push_prob": res["push_prob"],
+                    "fair_odds": round(1.0 / max(cal_eff, 0.01), 2), "ev": round(cal_ev, 1),
                 }
                 chl_analysis.append(item)
-                if ln.get("main") and stat_corn_mu is not None:
+                if allow_chl and ln.get("main") and stat_corn_mu is not None:
                     candidates.append(item)
 
         fha_analysis = []
@@ -2096,15 +2261,21 @@ class FootballPredictorEngine:
 
         confidence = self._compute_confidence(best_pick, data_level, consensus_info)
         sniper_tier = self._classify_sniper_tier(best_pick, data_level, consensus_info, odds_movement)
+        prof_state = self.state if has_full_hist else (self.espn_state if has_espn_hist else self.state)
+        prof_h_key = h_hist if has_full_hist else (h_espn_hist if has_espn_hist else None)
+        prof_a_key = a_hist if has_full_hist else (a_espn_hist if has_espn_hist else None)
+
         home_profile = self._build_team_profile(
-            home_ch, home_en, h_hist, h_espn, match.get("kickOffTime"),
-            implied_win_pct=round(final_h * 100.0, 1), implied_xg=round(exp_home_goals, 2)
+            home_ch, home_en, prof_h_key, h_espn, match.get("kickOffTime"),
+            implied_win_pct=round(final_h * 100.0, 1), implied_xg=round(exp_home_goals, 2),
+            rating_state=prof_state,
         )
         away_profile = self._build_team_profile(
-            away_ch, away_en, a_hist, a_espn, match.get("kickOffTime"),
-            implied_win_pct=round(final_a * 100.0, 1), implied_xg=round(exp_away_goals, 2)
+            away_ch, away_en, prof_a_key, a_espn, match.get("kickOffTime"),
+            implied_win_pct=round(final_a * 100.0, 1), implied_xg=round(exp_away_goals, 2),
+            rating_state=prof_state,
         )
-        h2h_list = list(reversed(self.state.h2h.get(tuple(sorted([h_hist, a_hist])), [])[-5:])) if (h_hist and a_hist) else []
+        h2h_list = list(reversed(prof_state.h2h.get(tuple(sorted([prof_h_key, prof_a_key])), [])[-5:])) if (prof_h_key and prof_a_key) else []
 
         reasons = self._generate_cantonese_reasons(
             home_ch, away_ch, best_pick, final_h, final_d, final_a,
@@ -2325,34 +2496,45 @@ class FootballPredictorEngine:
         prob = float(best_pick.get("prob") or 0.0)
         odds_v = float(best_pick.get("odds") or 0.0)
         ev = float(best_pick.get("ev") or -99.0)
+        mk = best_pick.get("market") or ""
+        bt_mk = (self.backtest_report.get("markets") or {}).get(mk) or {}
+        s_min_prob = float(bt_mk.get("s_tier_min_prob") or 66.0)
+        mk_allowed = self._market_allowed_for_picks(mk)
 
         is_s_tier = (
-            data_level == "full_ml"
+            mk_allowed
+            and data_level == "full_ml"
             and consensus.get("agreement", 0) == 6
             and float(consensus.get("spread_pct", 99.0)) <= 8.0
             and (
-                (prob >= 66.0 and odds_v >= 1.38 and ev >= -4.0)
-                or (prob >= 60.0 and ev >= 3.0 and support_steam)
+                (prob >= s_min_prob and odds_v >= 1.38 and ev >= -3.0)
+                or (prob >= max(62.0, s_min_prob - 3.0) and ev >= 3.0 and support_steam)
             )
         )
         if is_s_tier:
             steam_txt = "並獲得臨場急跌水資金印證" if support_steam else "模型分歧度極低"
             return {
-                "tier": "S", "label": "🎯 S 級・狙擊極穩", "short_label": "S 級狙擊",
-                "reason": f"6/6 模型完全一致（誤差 {consensus.get('spread_pct')}%），6 季大數據覆蓋且{steam_txt}，屬最高命中率篩選級別。",
+                "tier": "S", "label": "S 級・狙擊極穩", "short_label": "S 級狙擊",
+                "reason": f"6/6 模型完全一致（誤差 {consensus.get('spread_pct')}%），校準後勝率達 {prob:.1f}% 且{steam_txt}，通過歷史回測門檻。",
                 "support_steam": support_steam, "adverse_drift": False,
             }
 
-        if (data_level == "market_model" and prob < 58.0 and ev < 2.0) or (prob < 48.0 and ev < 3.5):
+        # Strict Mode C (寧缺勿濫): require real stats/history, backtest-approved market, >= 56% calibrated prob & EV >= 0
+        if (
+            not mk_allowed
+            or data_level == "market_model"
+            or prob < 56.0
+            or ev < 0.0
+        ):
             return {
-                "tier": "NO_BET", "label": "🛑 建議觀望 / 跳過", "short_label": "建議跳過",
-                "reason": "今場勢均力敵或缺乏足夠歷史戰績支撐，勝率同值搏率未達精選門檻，寧缺勿濫。",
+                "tier": "NO_BET", "label": "建議觀望 / 跳過", "short_label": "建議跳過",
+                "reason": "未達嚴格校準勝率（>= 56%）或正值搏率（EV >= 0%）門檻，或者缺乏歷史數據支撐，寧缺勿濫。",
                 "support_steam": support_steam, "adverse_drift": False,
             }
 
         return {
-            "tier": "A", "label": "⭐ A 級・精選重心", "short_label": "A 級重心",
-            "reason": "模型共識穩定、勝率與回報平衡，可按平注紀律適量參考。",
+            "tier": "A", "label": "A 級・精選重心", "short_label": "A 級重心",
+            "reason": "通過校準勝率與正值搏率門檻，模型共識穩定，可按平注紀律適量參考。",
             "support_steam": support_steam, "adverse_drift": False,
         }
 
@@ -2361,7 +2543,9 @@ class FootballPredictorEngine:
             return {"pct": 50, "stars": 2, "label": "一般參考"}
         base = best_pick["prob"]
         ev_bonus = float(np.clip(best_pick["ev"], -6.0, 12.0)) * 1.35
-        data_bonus = 6.0 if data_level == "full_ml" else (2.5 if data_level == "espn_stats" else -3.0)
+        data_bonus = 6.0 if data_level == "full_ml" else (
+            4.0 if data_level == "espn_history" else (2.5 if data_level == "espn_stats" else -3.0)
+        )
         cons_bonus = float(consensus.get("penalty", 0.0))
         score = int(np.clip(round(base + ev_bonus + data_bonus + cons_bonus), 40, 94))
         if not consensus.get("stable", True):
@@ -2383,11 +2567,13 @@ class FootballPredictorEngine:
         kickoff_iso: Optional[str] = None,
         implied_win_pct: Optional[float] = None,
         implied_xg: Optional[float] = None,
+        rating_state: Optional[TeamRatingState] = None,
     ) -> Dict[str, Any]:
+        st = rating_state or self.state
         rest_d = None
         mdt = _parse_iso_date(kickoff_iso or "")
         if hist_key and mdt:
-            prev = self.state.last_match_date.get(hist_key)
+            prev = st.last_match_date.get(hist_key)
             if prev:
                 diff = (mdt - prev).days
                 if 1 <= diff <= 30:
@@ -2395,25 +2581,25 @@ class FootballPredictorEngine:
 
         profile: Dict[str, Any] = {
             "name_ch": name_ch, "name_en": name_en,
-            "elo": round(self.state.elo[hist_key], 0) if hist_key else None,
+            "elo": round(st.elo[hist_key], 0) if hist_key else None,
             "rank": espn["rank"] if espn else None,
             "total_teams": espn["total_teams"] if espn else None,
             "points": espn["points"] if espn else None,
-            "played": espn["played"] if espn else (self.state.matches_played[hist_key] if hist_key else None),
+            "played": espn["played"] if espn else (st.matches_played[hist_key] if hist_key else None),
             "record": f"{espn['wins']}勝 {espn['draws']}和 {espn['losses']}負" if espn else None,
             "gf_pg": espn["gf_pg"] if espn else None,
             "ga_pg": espn["ga_pg"] if espn else None,
             "ppg": espn["ppg"] if espn else None,
             "rest_days": rest_d,
-            "avg_corners_for": round(0.5 * (self.state.corn_for_home[hist_key] + self.state.corn_for_away[hist_key]), 1)
-            if (hist_key and self.state.corner_matches[hist_key] >= 3) else None,
+            "avg_corners_for": round(0.5 * (st.corn_for_home[hist_key] + st.corn_for_away[hist_key]), 1)
+            if (hist_key and st.corner_matches[hist_key] >= 3) else None,
             "implied_win_pct": implied_win_pct,
             "implied_xg": implied_xg,
             "recent_form": [], "recent_5_gf": None, "recent_5_ga": None,
         }
 
-        if hist_key and self.state.recent[hist_key]:
-            rec = list(self.state.recent[hist_key])[-5:]
+        if hist_key and st.recent[hist_key]:
+            rec = list(st.recent[hist_key])[-5:]
             profile["recent_form"] = [
                 {"res": x["res"], "score": f"{x['gf']}-{x['ga']}", "opponent": x["opponent"], "venue": x["venue"], "date": x["date"]}
                 for x in rec

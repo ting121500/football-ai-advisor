@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="適可而止，時刻自律",
-    version="5.0.0",
+    version="6.0.0",
     lifespan=lifespan,
 )
 
@@ -224,9 +224,9 @@ async def top_picks(limit: int = Query(8, ge=1, le=20)) -> Dict[str, Any]:
             except Exception:
                 continue
         scored.sort(key=lambda x: x["rank_score"], reverse=True)
-        # Prefer S and A tier picks over NO_BET matches
+        # Strict Mode C: only return qualified S/A picks (0 if none meet calibrated bar)
         qualified = [x for x in scored if x["sniper_tier"]["tier"] != "NO_BET"]
-        return (qualified if len(qualified) >= min(limit, 3) else scored)[:limit]
+        return qualified[:limit]
 
     picks = await asyncio.to_thread(_compute_all)
     return {
@@ -248,9 +248,14 @@ async def get_parlays() -> Dict[str, Any]:
 
 @app.get("/api/tracker")
 async def get_tracker() -> Dict[str, Any]:
-    """Return live verified prediction performance ledger."""
+    """Return live verified prediction performance ledger + per-market backtest summary."""
     pred_tracker.load()
-    return pred_tracker.build_summary()
+    summary = pred_tracker.build_summary()
+    summary["backtest"] = {
+        "market_baseline": (predictor.backtest_report or {}).get("market_baseline"),
+        "markets": (predictor.backtest_report or {}).get("markets"),
+    }
+    return summary
 
 
 if __name__ == "__main__":

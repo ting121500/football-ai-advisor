@@ -11,5 +11,7 @@ data_cache/fd_historical_matches.json
 data_cache/ml_ensemble_v3.json
 data_cache/ml_ensemble_v4.json
 data_cache/ml_ensemble_v5.json
+data_cache/ml_ensemble_v6.json
+data_cache/calibration_v6.json
 data_cache/espn_standings_v4.json
 data_cache/espn_team_forms_v4.json
