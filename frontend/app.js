@@ -152,20 +152,8 @@ function outcomeCh(o) {
 }
 
 function updateStatusBanner() {
-  const activeCount = getActiveMatches().length;
-  const mInfo = state.modelInfo || {};
-  const histCount = mInfo.total_historical_matches || 0;
-  const ensCount = mInfo.ensemble_models || 6;
-  const sAcc = mInfo.s_tier_val_accuracy
-    ? ` · S 級狙擊驗證 ${mInfo.s_tier_val_accuracy}%`
-    : mInfo.high_consensus_accuracy_1x2
-    ? ` · 高共識驗證 ${mInfo.high_consensus_accuracy_1x2}%`
-    : "";
   const updTime = fmtHktTime(state.snapshotFetchedAt);
-  const modeTag = IS_LOCAL_API ? "即時連線" : "雲端自動同步";
-  const staleMin = state.snapshotFetchedAt ? Math.floor((Date.now() - state.snapshotFetchedAt * 1000) / 60000) : 0;
-  const staleNote = !IS_LOCAL_API && staleMin >= 45 ? ` · 提示：數據已過 ${staleMin} 分鐘，已自動隱藏完場賽事` : "";
-  els.statusLine.textContent = `ML v5 ${modeTag} · ${activeCount} 場進行中/未開波 · ${ensCount} 模型訓練 ${histCount.toLocaleString()} 場${sAcc}（更新：${updTime}${staleNote}）`;
+  els.statusLine.textContent = updTime ? `v5 · 更新：${updTime}` : "v5";
 }
 
 async function fetchStaticSnapshot() {
@@ -315,7 +303,7 @@ async function showTopPicks() {
   state.selectedMatchId = null;
   setMobilePane("top_picks");
   renderMatchList();
-  els.contentPane.innerHTML = `<div class="loading-box">正在以 6 模型深度集成 ML v4 掃描全部未開波球賽...</div>`;
+  els.contentPane.innerHTML = `<div class="loading-box">正在掃描未開波球賽...</div>`;
   try {
     let data;
     if (IS_LOCAL_API) {
@@ -343,8 +331,7 @@ async function showTopPicks() {
     els.contentPane.innerHTML = `
       <div class="section-heading">
         <div>
-          <h2>今日精選高信心重心（現存 ${upcomingCount} 場未開波）</h2>
-          <p>由 6 模型分層集成 ML v5 嚴格篩選：優先置頂「🎯 S 級・狙擊極穩」場次，並自動剔除模型分歧或異常升水嘅「🛑 建議跳過」場次。</p>
+          <h2>今日精選高信心重心（${upcomingCount} 場未開波）</h2>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-indigo desktop-only" id="inlineTrackerBtn" type="button">📊 睇實戰戰績</button>
