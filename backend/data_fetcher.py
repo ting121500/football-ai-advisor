@@ -1462,14 +1462,14 @@ class FootballDataHub:
         out: Dict[str, Dict[str, Any]] = {}
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                for start_idx in (1, 51, 101):
+                for start_idx in (1, 21, 41, 61, 81, 101):
                     payload = {
                         "operationName": "matchResults",
                         "variables": {
                             "startDate": start_str,
                             "endDate": end_str,
                             "startIndex": start_idx,
-                            "endIndex": start_idx + 49,
+                            "endIndex": start_idx + 19,
                             "teamId": None,
                         },
                         "query": HKJC_HISTORIC_RESULTS_QUERY,
@@ -1508,7 +1508,7 @@ class FootballDataHub:
                                 "corners_total": corners_tot,
                             }
                     total_avail = int(((data.get("matchNumByDate") or {}).get("total")) or 0)
-                    if start_idx + 49 >= total_avail:
+                    if start_idx + 19 >= total_avail:
                         break
         except Exception:
             pass
