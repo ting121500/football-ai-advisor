@@ -32,7 +32,25 @@ from .data_fetcher import (
     parse_kickoff_ts,
 )
 
-NEWS_CACHE_PATH = CACHE_DIR / "match_news_v7.json"
+NEWS_CACHE_PATH = CACHE_DIR / "match_news_v8.json"
+
+PREVIEW_NOISE_RE = re.compile(
+    r"\b(predicted xi|predicted lineups?|how to watch|match preview|preview:|"
+    r"prediction|betting tips|live stream|where to watch|odds,? picks)\b",
+    re.IGNORECASE,
+)
+HARD_EVENT_RE = re.compile(
+    r"\b(ruled out|sidelined|hamstring|knee|ankle|calf|groin|acl|surgery|"
+    r"suspend\w*|ban(?:ned)?|red card|sacked|fired|dismissed|set to miss|misses|"
+    r"fitness blow|injury blow|injury doubt|will .{1,25} play)\b|"
+    r"(傷缺|受傷|停賽|缺陣|拉傷|養傷|休戰|解僱|炒魷|易帥)",
+    re.IGNORECASE,
+)
+GENERIC_TEAM_NEWS_RE = re.compile(
+    r"\b(team news|lineups?|big injury updates?|injuries)\b",
+    re.IGNORECASE,
+)
+VS_SPLIT_RE = re.compile(r"\b(?:vs\.?|v\.?|against)\b", re.IGNORECASE)
 
 # Concrete event patterns (English + Traditional Chinese)
 INJURY_PATTERNS = re.compile(
@@ -60,10 +78,23 @@ RETURN_PATTERNS = re.compile(
 
 def classify_article_event(title: str, desc: str = "") -> Tuple[str, float]:
     """Return (event_tag_ch, score_delta) for a single football news item."""
-    text = f"{title} {desc}".strip()
+    t_title = (title or "").strip()
+    text = f"{t_title} {desc}".strip()
+
+    # Filter generic preview / predicted-XI / generic 'Team News: A vs B' articles unless hard event present
+    if PREVIEW_NOISE_RE.search(t_title) and not HARD_EVENT_RE.search(t_title):
+        return "賽前前瞻", 0.0
+    if (
+        GENERIC_TEAM_NEWS_RE.search(t_title)
+        and VS_SPLIT_RE.search(t_title)
+        and not HARD_EVENT_RE.search(t_title)
+        and not RETURN_PATTERNS.search(t_title)
+    ):
+        return "賽前前瞻", 0.0
+
     if INJURY_PATTERNS.search(text):
         # If title explicitly says "returns from injury", classify as return boost
-        if RETURN_PATTERNS.search(title):
+        if RETURN_PATTERNS.search(t_title):
             return "主力復出", 0.6
         return "傷停警號", -1.0
     if TURMOIL_PATTERNS.search(text):
@@ -73,6 +104,100 @@ def classify_article_event(title: str, desc: str = "") -> Tuple[str, float]:
     if RETURN_PATTERNS.search(text):
         return "主力復出", 0.6
     return "賽前資訊", 0.0
+
+
+def _first_token_pos(text_low: str, text_raw: str, tokens: List[str]) -> Optional[int]:
+    best = None
+    for tok in tokens:
+        if not tok:
+            continue
+        if tok.isascii():
+            m = re.search(rf"\b{re.escape(tok)}\b", text_low)
+            pos = m.start() if m else None
+        else:
+            idx = text_raw.find(tok)
+            pos = idx if idx >= 0 else None
+        if pos is not None and (best is None or pos < best):
+            best = pos
+    return best
+
+
+def _scorer_surname(full_name: str) -> str:
+    parts = [p for p in re.sub(r"[^a-zA-Z\s-]", "", full_name or "").strip().lower().split() if len(p) >= 4]
+    return parts[-1] if parts else ""
+
+
+def attribute_article_side(
+    title: str,
+    desc: str,
+    h_toks: List[str],
+    a_toks: List[str],
+    h_scorer: str = "",
+    a_scorer: str = "",
+) -> Tuple[str, bool]:
+    """Attribute an article to 'H', 'A', or 'BOTH', plus whether a team's top scorer is explicitly named."""
+    title_low = (title or "").lower()
+    t_raw = f"{title} {desc}"
+    t_low = t_raw.lower()
+
+    # 1. Explicit top-scorer surname match in title (highest precision)
+    hs_key = _scorer_surname(h_scorer)
+    as_key = _scorer_surname(a_scorer)
+    hit_hs = bool(hs_key and re.search(rf"\b{re.escape(hs_key)}\b", title_low))
+    hit_as = bool(as_key and re.search(rf"\b{re.escape(as_key)}\b", title_low))
+    if hit_hs and not hit_as:
+        return "H", True
+    if hit_as and not hit_hs:
+        return "A", True
+
+    th = _text_mentions_team(title_low, title, h_toks)
+    ta = _text_mentions_team(title_low, title, a_toks)
+    if th and not ta:
+        return "H", False
+    if ta and not th:
+        return "A", False
+
+    # 2. Both teams in title: only attribute to pre-'vs' team if an event keyword also sits before 'vs'
+    # (prevents fixture titles like "Team News: Crystal Palace vs. Bournemouth" from falsely picking Home)
+    if th and ta:
+        ev_m = (
+            INJURY_PATTERNS.search(title)
+            or TURMOIL_PATTERNS.search(title)
+            or ROTATION_PATTERNS.search(title)
+            or RETURN_PATTERNS.search(title)
+        )
+        vs_m = VS_SPLIT_RE.search(title)
+        if vs_m and ev_m and ev_m.start() < vs_m.start():
+            before_raw = title[: vs_m.start()]
+            before_low = before_raw.lower()
+            bh = _text_mentions_team(before_low, before_raw, h_toks)
+            ba = _text_mentions_team(before_low, before_raw, a_toks)
+            if bh and not ba:
+                return "H", False
+            if ba and not bh:
+                return "A", False
+
+        # 3. Proximity to event keyword inside title (only if clearly separated, not bare "A vs B")
+        if ev_m and not (vs_m and abs(vs_m.start() - (_first_token_pos(title_low, title, h_toks) or 0)) < 25 and abs(vs_m.end() - (_first_token_pos(title_low, title, a_toks) or 0)) < 8):
+            ev_pos = ev_m.start()
+            hp = _first_token_pos(title_low, title, h_toks)
+            ap = _first_token_pos(title_low, title, a_toks)
+            if hp is not None and ap is not None:
+                dh, da = abs(hp - ev_pos), abs(ap - ev_pos)
+                if dh + 8 < da:
+                    return "H", False
+                if da + 8 < dh:
+                    return "A", False
+        return "BOTH", False
+
+    # 4. Fallback to combined title + description
+    hit_h = _text_mentions_team(t_low, t_raw, h_toks)
+    hit_a = _text_mentions_team(t_low, t_raw, a_toks)
+    if hit_h and not hit_a:
+        return "H", False
+    if hit_a and not hit_h:
+        return "A", False
+    return "BOTH", False
 
 
 def _team_tokens(name_en: str, name_ch: str = "") -> List[str]:
@@ -154,7 +279,10 @@ class NewsIntelEngine:
             pass
 
     async def hydrate_for_matches(
-        self, matches: List[Dict[str, Any]], max_age_hours: float = 2.0
+        self,
+        matches: List[Dict[str, Any]],
+        max_age_hours: float = 2.0,
+        espn_summaries: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         self._load_cache(max_age_hours=max_age_hours)
         now = time.time()
@@ -307,6 +435,10 @@ class NewsIntelEngine:
             ac = (m.get("awayTeam") or {}).get("name_ch") or ""
             h_toks = _team_tokens(he, hc)
             a_toks = _team_tokens(ae, ac)
+            es_sum = (espn_summaries or {}).get(mid) or {}
+            es_ldr = es_sum.get("leaders") or {}
+            h_scorer = (es_ldr.get("home") or {}).get("top_scorer") or ""
+            a_scorer = (es_ldr.get("away") or {}).get("top_scorer") or ""
 
             matched_articles: List[Dict[str, Any]] = []
             seen_titles = set()
@@ -325,20 +457,12 @@ class NewsIntelEngine:
                 seen_titles.add(t_key)
 
                 tag, delta = classify_article_event(art["title"], art.get("desc", ""))
-                # Determine side attribution: if title specifically mentions only one team, attribute to that team
-                title_low = art["title"].lower()
-                th = _text_mentions_team(title_low, art["title"], h_toks)
-                ta = _text_mentions_team(title_low, art["title"], a_toks)
-                if th and not ta:
-                    side = "H"
-                elif ta and not th:
-                    side = "A"
-                elif hit_h and not hit_a:
-                    side = "H"
-                elif hit_a and not hit_h:
-                    side = "A"
-                else:
-                    side = "BOTH"
+                side, is_key_scorer = attribute_article_side(
+                    art["title"], art.get("desc", ""), h_toks, a_toks, h_scorer, a_scorer
+                )
+                if is_key_scorer and delta < 0.0:
+                    tag = "核心傷停"
+                    delta = -1.5
 
                 matched_articles.append({
                     "title": art["title"][:140],
@@ -348,16 +472,20 @@ class NewsIntelEngine:
                     "team_side": side,
                     "tag": tag,
                     "score": delta,
+                    "key_scorer": is_key_scorer,
                 })
 
             # Prioritize event-tagged articles first, then cap to 5
             matched_articles.sort(key=lambda x: (x["score"] == 0.0, -abs(x["score"])))
             top_arts = matched_articles[:5]
 
-            home_score = round(sum(a["score"] for a in top_arts if a["team_side"] == "H"), 2)
-            away_score = round(sum(a["score"] for a in top_arts if a["team_side"] == "A"), 2)
-            home_flags = sorted({a["tag"] for a in top_arts if a["team_side"] in ("H", "BOTH") and a["tag"] != "賽前資訊"})
-            away_flags = sorted({a["tag"] for a in top_arts if a["team_side"] in ("A", "BOTH") and a["tag"] != "賽前資訊"})
+            both_sum = sum(a["score"] for a in top_arts if a["team_side"] == "BOTH")
+            home_raw = sum(a["score"] for a in top_arts if a["team_side"] == "H") + 0.35 * both_sum
+            away_raw = sum(a["score"] for a in top_arts if a["team_side"] == "A") + 0.35 * both_sum
+            home_score = round(max(-3.0, min(1.5, home_raw)), 2)
+            away_score = round(max(-3.0, min(1.5, away_raw)), 2)
+            home_flags = sorted({a["tag"] for a in top_arts if a["team_side"] in ("H", "BOTH") and a["tag"] not in ("賽前資訊", "賽前前瞻")})
+            away_flags = sorted({a["tag"] for a in top_arts if a["team_side"] in ("A", "BOTH") and a["tag"] not in ("賽前資訊", "賽前前瞻")})
 
             self.match_news[mid] = {
                 "_fetched_at": round(now, 1),

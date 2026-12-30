@@ -2581,12 +2581,53 @@ class FootballPredictorEngine:
         # Pre-Match Real-World Context Layer: Official Injuries/Key Scorer Absence + Referee + Weather
         match_wx = self.hub.match_weather.get(str(match.get("id") or ""))
         prematch_ctx = self._evaluate_prematch_context(espn_sum, match_wx, home_ch, away_ch)
-        blend_lh = max(0.30, blend_lh * prematch_ctx["goal_mult_h"])
-        blend_la = max(0.30, blend_la * prematch_ctx["goal_mult_a"])
+
+        # Bounded Bayesian Pre-Match News Nudge (coordinated with prematch_ctx to prevent double-counting)
+        news_impact_summary = ""
+        news_h_mult = 1.0
+        news_a_mult = 1.0
+        news_prob_nudge = 0.0
+        if match_news and match_news.get("articles"):
+            h_nsc = float(match_news.get("home_score") or 0.0)
+            a_nsc = float(match_news.get("away_score") or 0.0)
+            net_nsc = float(np.clip(h_nsc - a_nsc, -2.5, 2.5))
+            if abs(net_nsc) >= 0.8:
+                news_prob_nudge = float(np.clip(net_nsc * 0.012, -0.030, 0.030))
+            if not prematch_ctx.get("home_key_absent"):
+                if h_nsc <= -1.5:
+                    news_h_mult = 0.92
+                elif h_nsc <= -1.0:
+                    news_h_mult = 0.95
+                elif h_nsc >= 0.6:
+                    news_h_mult = 1.03
+            if not prematch_ctx.get("away_key_absent"):
+                if a_nsc <= -1.5:
+                    news_a_mult = 0.92
+                elif a_nsc <= -1.0:
+                    news_a_mult = 0.95
+                elif a_nsc >= 0.6:
+                    news_a_mult = 1.03
+            if abs(news_prob_nudge) >= 0.005 or news_h_mult != 1.0 or news_a_mult != 1.0:
+                parts_ni = []
+                if h_nsc != 0.0:
+                    parts_ni.append(f"主隊新聞 {h_nsc:+.1f}")
+                if a_nsc != 0.0:
+                    parts_ni.append(f"客隊新聞 {a_nsc:+.1f}")
+                if abs(news_prob_nudge) >= 0.005:
+                    parts_ni.append(f"主勝修正 {news_prob_nudge * 100.0:+.1f}%")
+                news_impact_summary = "已納入勝率與入球計算（" + " · ".join(parts_ni) + "）"
+            else:
+                news_impact_summary = "已自動掃描並納入評估（暫無顯著單邊傷停偏差）"
+
+        eff_h_mult = min(prematch_ctx["goal_mult_h"], news_h_mult) if news_h_mult < 1.0 else prematch_ctx["goal_mult_h"] * news_h_mult
+        eff_a_mult = min(prematch_ctx["goal_mult_a"], news_a_mult) if news_a_mult < 1.0 else prematch_ctx["goal_mult_a"] * news_a_mult
+        blend_lh = max(0.30, blend_lh * eff_h_mult)
+        blend_la = max(0.30, blend_la * eff_a_mult)
         final_o25 = float(np.clip(final_o25 + prematch_ctx["o25_nudge"], 0.10, 0.90))
-        if abs(prematch_ctx["prob_h_nudge"]) > 1e-4 or abs(prematch_ctx["draw_nudge"]) > 1e-4:
-            final_h = max(0.02, final_h + prematch_ctx["prob_h_nudge"])
-            final_a = max(0.02, final_a - prematch_ctx["prob_h_nudge"])
+        tot_prob_h_nudge = float(np.clip(prematch_ctx["prob_h_nudge"] + news_prob_nudge, -0.035, 0.035))
+        if abs(tot_prob_h_nudge) > 1e-4 or abs(prematch_ctx["draw_nudge"]) > 1e-4:
+            final_h = max(0.02, final_h + tot_prob_h_nudge)
+            final_a = max(0.02, final_a - tot_prob_h_nudge)
             final_d = max(0.03, final_d + prematch_ctx["draw_nudge"])
             s_ctx = max(final_h + final_d + final_a, 1e-6)
             final_h, final_d, final_a = final_h / s_ctx, final_d / s_ctx, final_a / s_ctx
@@ -3066,7 +3107,7 @@ class FootballPredictorEngine:
                 elif side_bp == "A" and a_sc <= -0.8:
                     news_risk = True
                     news_risk_msg = f"新聞風險提示：{away_ch}近 72 小時出現負面新聞（{a_fl or '傷停/動盪'}），已阻止升上 S 級，請先查閱下方新聞詳情。"
-            elif mk_bp == "HIL" and (h_sc <= -1.0 or a_sc <= -1.0):
+            elif mk_bp in ("HIL", "FHL") and (h_sc <= -1.0 or a_sc <= -1.0):
                 news_risk = True
                 who = home_ch if h_sc <= a_sc else away_ch
                 fl = h_fl if h_sc <= a_sc else a_fl
@@ -3171,6 +3212,7 @@ class FootballPredictorEngine:
                 "home_flags": match_news.get("home_flags") or [],
                 "away_flags": match_news.get("away_flags") or [],
                 "has_risk": bool(match_news.get("has_risk") or news_risk),
+                "impact_summary": news_impact_summary,
                 "articles": match_news.get("articles") or [],
             }
 
@@ -3950,7 +3992,7 @@ class FootballPredictorEngine:
                     f5_st, f5_d, f5_n = "positive", 3.0, f"對手出現{opp_fl or '傷停利好'}"
                 else:
                     f5_st, f5_d, f5_n = "neutral", 0.0, f"已掃描 {len(match_news['articles'])} 篇新聞無警號"
-            elif mk == "HIL":
+            elif mk in ("HIL", "FHL"):
                 if h_sc <= -1.0 or a_sc <= -1.0:
                     f5_st, f5_d, f5_n = "risk", -4.0, "球隊有重要傷停變數"
                 else:

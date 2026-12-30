@@ -1418,7 +1418,7 @@ function renderMatchAnalysis(d) {
     if (!ni || !(ni.articles || []).length) return "";
     const sideLabel = (sd) => (sd === "H" ? m.homeTeam.name_ch : sd === "A" ? m.awayTeam.name_ch : "雙方相關");
     const tagCls = (t) =>
-      t === "傷停警號" || t === "易帥動盪"
+      t === "核心傷停" || t === "傷停警號" || t === "易帥動盪"
         ? "tag-danger"
         : t === "輪換風險"
         ? "tag-amber"
@@ -1436,11 +1436,13 @@ function renderMatchAnalysis(d) {
         </a>`
       )
       .join("");
+    const impactTxt = ni.impact_summary ? `<p class="u-meta u-mb-12">${esc(ni.impact_summary)}</p>` : "";
     return `<section class="panel">
       <div class="panel-head">
         <h3 class="panel-title">賽前新聞（72 小時）</h3>
-        ${ni.has_risk ? `<span class="tag tag-danger">風險新聞</span>` : `<span class="panel-sub">一般參考</span>`}
+        ${ni.has_risk ? `<span class="tag tag-danger">風險新聞</span>` : `<span class="panel-sub">已納入模型評估</span>`}
       </div>
+      ${impactTxt}
       <div class="news-list">${rows}</div>
     </section>`;
   };

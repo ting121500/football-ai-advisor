@@ -36,12 +36,14 @@ async def export_all() -> Dict[str, Any]:
     all_matches = data_hub.filter_active_matches(res["matches"], now_ts=now)
     news_map: Dict[str, Dict[str, Any]] = {}
     if all_matches:
-        _, _, news_map = await asyncio.gather(
+        await asyncio.gather(
             data_hub.hydrate_espn_forms_for_matches(all_matches),
             data_hub.hydrate_espn_summaries_for_matches(all_matches),
-            news_engine.hydrate_for_matches(all_matches),
         )
-        await data_hub.hydrate_weather_for_matches(all_matches)
+        _, news_map = await asyncio.gather(
+            data_hub.hydrate_weather_for_matches(all_matches),
+            news_engine.hydrate_for_matches(all_matches, espn_summaries=data_hub.espn_match_summaries),
+        )
 
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     DATA_OUT_DIR.mkdir(parents=True, exist_ok=True)
