@@ -25,7 +25,7 @@ import numpy as np
 from .data_fetcher import CACHE_DIR
 from .tracker import settle_bet
 
-CALIBRATION_PATH = CACHE_DIR / "calibration_v7.json"
+CALIBRATION_PATH = CACHE_DIR / "calibration_v8.json"
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +249,8 @@ def run_multi_market_backtest(
     eval_ah_fn: Callable[[np.ndarray, str, str, float], Dict[str, float]],
     corner_pmf_fn: Callable[[float], np.ndarray],
     eval_hilo_fn: Callable[[np.ndarray, str, str, float], Dict[str, float]],
+    cal_fhl_o15: Optional[np.ndarray] = None,
+    hdc_ml_h_map: Optional[Dict[int, float]] = None,
 ) -> Dict[str, Any]:
     """
     Reproduce live score-matrix + market evaluation on the chronological validation set,
@@ -270,6 +272,7 @@ def run_multi_market_backtest(
     rec_hdc: List[Tuple[float, float, float, int]] = []
     rec_hil: List[Tuple[float, float, float, int]] = []
     rec_chl: List[Tuple[float, float, float, int]] = []
+    rec_fhl: List[Tuple[float, float, float, int]] = []
 
     # Per-league out-of-sample predictability scoring (League Skill Gating)
     lg_buckets: Dict[str, List[Tuple[float, float, float]]] = {}  # lg -> [(nll, hit, top_p)]
@@ -328,10 +331,18 @@ def run_multi_market_backtest(
             mat = cal_matrix_fn(base_mat, p_h, p_d, p_a, p_o25)
             eh = eval_ah_fn(mat, cond, "H", float(ah_oh))
             ea = eval_ah_fn(mat, cond, "A", float(ah_oa))
-            if eh["eff_win_prob"] >= ea["eff_win_prob"]:
-                side_h, raw_p, odd_h = "H", eh["eff_win_prob"] / 100.0, float(ah_oh)
+            p_h_mat = eh["eff_win_prob"] / 100.0
+            p_a_mat = ea["eff_win_prob"] / 100.0
+            if hdc_ml_h_map is not None and i in hdc_ml_h_map:
+                p_ml_h = float(hdc_ml_h_map[i])
+                p_h_blend = float(np.clip(0.55 * p_ml_h + 0.45 * p_h_mat, 0.04, 0.96))
+                p_a_blend = float(np.clip(0.55 * (1.0 - p_ml_h) + 0.45 * p_a_mat, 0.04, 0.96))
             else:
-                side_h, raw_p, odd_h = "A", ea["eff_win_prob"] / 100.0, float(ah_oa)
+                p_h_blend, p_a_blend = p_h_mat, p_a_mat
+            if p_h_blend >= p_a_blend:
+                side_h, raw_p, odd_h = "H", p_h_blend, float(ah_oh)
+            else:
+                side_h, raw_p, odd_h = "A", p_a_blend, float(ah_oa)
             outcome, prof = settle_bet("HDC", side_h, cond, odd_h, hg, ag)
             if outcome in ("WIN", "HALF_WIN", "LOSE", "HALF_LOSS") and prof is not None:
                 hit_h = 1.0 if outcome in ("WIN", "HALF_WIN") else 0.0
@@ -353,6 +364,16 @@ def run_multi_market_backtest(
             outcome, _ = settle_bet("CHL", side_c, line_str, 1.90, hg, ag, corners_total=tot_c)
             if outcome in ("WIN", "LOSE"):
                 rec_chl.append((raw_p, 1.0 if outcome == "WIN" else 0.0, float("nan"), i))
+
+        # FHL (First-Half Over/Under 1.5 Goals calibration — no historical HT odds)
+        hthg, htag = m.get("hthg"), m.get("htag")
+        if hthg is not None and htag is not None and cal_fhl_o15 is not None and i < len(cal_fhl_o15):
+            p_ht_o15 = float(np.clip(cal_fhl_o15[i], 0.06, 0.94))
+            pick_over_ht = p_ht_o15 >= 0.5
+            raw_p_ht = p_ht_o15 if pick_over_ht else (1.0 - p_ht_o15)
+            actual_over_ht = (int(hthg) + int(htag)) >= 2
+            hit_ht = 1.0 if (pick_over_ht == actual_over_ht) else 0.0
+            rec_fhl.append((raw_p_ht, hit_ht, float("nan"), i))
 
     def _fit_and_eval(
         recs: List[Tuple[float, float, float, int]], market_name: str, has_odds: bool
@@ -436,6 +457,7 @@ def run_multi_market_backtest(
     cal_hdc, sum_hdc = _fit_and_eval(rec_hdc, "HDC", True)
     cal_hil, sum_hil = _fit_and_eval(rec_hil, "HIL", True)
     cal_chl, sum_chl = _fit_and_eval(rec_chl, "CHL", False)
+    cal_fhl, sum_fhl = _fit_and_eval(rec_fhl, "FHL", False)
 
     market_baseline = {
         "samples": len(mkt_ll_vals),
@@ -475,7 +497,7 @@ def run_multi_market_backtest(
         }
 
     report = {
-        "version": "v7",
+        "version": "v8",
         "market_baseline": market_baseline,
         "league_skill": league_skill,
         "markets": {
@@ -483,12 +505,14 @@ def run_multi_market_backtest(
             "HDC": sum_hdc,
             "HIL": sum_hil,
             "CHL": sum_chl,
+            "FHL": sum_fhl,
         },
         "calibrators": {
             "HAD": cal_had.to_dict(),
             "HDC": cal_hdc.to_dict(),
             "HIL": cal_hil.to_dict(),
             "CHL": cal_chl.to_dict(),
+            "FHL": cal_fhl.to_dict(),
         },
     }
 
@@ -501,13 +525,15 @@ def run_multi_market_backtest(
     return report
 
 
-def load_calibration_v7() -> Optional[Dict[str, Any]]:
-    if not CALIBRATION_PATH.exists():
-        return None
-    try:
-        return json.loads(CALIBRATION_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+def load_calibration_v8() -> Optional[Dict[str, Any]]:
+    for path in (CALIBRATION_PATH, CACHE_DIR / "calibration_v7.json"):
+        if path.exists():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+    return None
 
 
-load_calibration_v6 = load_calibration_v7
+load_calibration_v7 = load_calibration_v8
+load_calibration_v6 = load_calibration_v8

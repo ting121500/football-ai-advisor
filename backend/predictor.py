@@ -23,7 +23,7 @@ import numpy as np
 from scipy.optimize import minimize, minimize_scalar
 from scipy.stats import nbinom, poisson
 
-from .backtest import IsotonicCalibratorNP, load_calibration_v7, run_multi_market_backtest
+from .backtest import IsotonicCalibratorNP, load_calibration_v8, run_multi_market_backtest
 from .data_fetcher import (
     CACHE_DIR,
     HKJC_TO_FD_LEAGUE,
@@ -37,8 +37,8 @@ from .data_fetcher import (
 MAX_GOALS = 8
 MAX_HALF_GOALS = 5
 MAX_CORNERS = 26
-MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v7.npz"
-MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v7.json"
+MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v8.npz"
+MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v8.json"
 
 FEATURE_NAMES = (
     "elo_diff", "ppg3_diff", "ppg5_diff", "ppg10_diff", "sos_ppg5_diff",
@@ -52,6 +52,7 @@ FEATURE_NAMES = (
     "recent_btts", "shot_conv_diff", "pi_diff", "pi_overall_diff",
     "tsr_diff", "sotr_diff", "congestion_14d_diff", "red_card_luck_diff",
     "cards_for_diff", "sharp_vs_avg_h", "sharp_vs_avg_a",
+    "tactical_counter_passive", "tactical_siege_mismatch", "ht_goal_pace_sum", "xg_proxy_diff",
 )
 # Core market, Elo, expected goals, Pi-ratings, TSR, and league baseline features protected from pruning
 PROTECTED_1X2_FEATURES = {0, 2, 17, 18, 19, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 42, 44, 45}
@@ -1139,6 +1140,15 @@ class TeamRatingState:
 
         cong_diff = (self._congestion_14d(h_key, mdt) - self._congestion_14d(a_key, mdt)) / 3.0
 
+        # v8 Continuous Tactical & Half-Time Interaction Features
+        tac_counter_passive = (
+            max(0.0, 0.50 - h5["tsr"]) * self.shot_conv[h_key] * max(0.0, 13.0 - self.shots_for[a_key])
+            + max(0.0, 0.50 - a5["tsr"]) * self.shot_conv[a_key] * max(0.0, 13.0 - self.shots_for[h_key])
+        )
+        tac_siege_mismatch = (h5["tsr"] - a5["tsr"]) / max(self.def_away[a_key] + self.def_home[h_key], 0.8)
+        ht_goal_pace_sum = exp_ht_h + exp_ht_a
+        xg_proxy_diff = (h5["sotr"] * self.shot_conv[h_key] - a5["sotr"] * self.shot_conv[a_key]) * 3.0
+
         feats = np.array([
             elo_diff,                               # 0
             h3["ppg"] - a3["ppg"],                  # 1
@@ -1191,6 +1201,10 @@ class TeamRatingState:
             (self.cards_for[h_key] - self.cards_for[a_key]) / 2.0,  # 48 (Discipline cards diff)
             sharp_vs_avg_h,                         # 49 (Pinnacle sharp vs market avg H)
             sharp_vs_avg_a,                         # 50 (Pinnacle sharp vs market avg A)
+            tac_counter_passive,                    # 51 (Counter vs passive opponent neutralization)
+            tac_siege_mismatch,                     # 52 (High-press vs low-block siege mismatch)
+            ht_goal_pace_sum,                       # 53 (First-half combined goal pace)
+            xg_proxy_diff,                          # 54 (Shot-on-target x conversion xG proxy diff)
         ], dtype=float)
         return feats, dc_prior
 
@@ -1391,12 +1405,23 @@ class FootballPredictorEngine:
         self.temp_fav: float = 1.0
         self.steam_weight: float = 0.35
 
-        # 3-Model Over/Under 2.5 Stacking Ensemble
+        # 4-Model Over/Under 2.5 Stacking Ensemble (v8 adds ou_res Market-Residual)
         self.ou_lr: Optional[SoftmaxLogisticModel] = None
         self.ou_mlp: Optional[NeuralNetClassifier] = None
         self.ou_gbdt: Optional[Depth3GBDTNP] = None
-        self.stack_w_ou: np.ndarray = np.array([0.40, 0.30, 0.30], dtype=float)
+        self.ou_res: Optional[ResidualLogitLogisticModel] = None
+        self.stack_w_ou: np.ndarray = np.array([0.25, 0.20, 0.20, 0.35], dtype=float)
         self.temp_ou: float = 1.0
+
+        # v8 Dedicated First-Half Over 1.5 Goals (FHL) Ensemble
+        self.fhl_lr: Optional[SoftmaxLogisticModel] = None
+        self.fhl_gbdt: Optional[Depth3GBDTNP] = None
+        self.temp_fhl: float = 1.0
+
+        # v8 Dedicated Asian Handicap (HDC) Residual + GBDT Ensemble
+        self.hdc_res: Optional[ResidualLogitLogisticModel] = None
+        self.hdc_gbdt: Optional[Depth3GBDTNP] = None
+        self.temp_hdc: float = 1.0
 
         # 3-Model BTTS (兩隊都有入球) Stacking Ensemble
         self.btts_lr: Optional[SoftmaxLogisticModel] = None
@@ -1443,7 +1468,8 @@ class FootballPredictorEngine:
         cals = report.get("calibrators") or {}
         self.calibrators = {
             mk: IsotonicCalibratorNP.from_dict(cals.get(mk))
-            for mk in ("HAD", "HDC", "HIL", "CHL")
+            for mk in ("HAD", "HDC", "HIL", "CHL", "FHL")
+            if cals.get(mk) is not None
         }
 
     def train_or_load(self) -> Dict[str, Any]:
@@ -1504,7 +1530,7 @@ class FootballPredictorEngine:
                     meta = json.load(f)
                 if meta.get("n_samples") == n_samples and n_samples > 500:
                     self._load_weights(np.load(MODEL_CACHE_PATH), meta)
-                    self._load_calibrators_from_report(load_calibration_v7())
+                    self._load_calibrators_from_report(load_calibration_v8())
                     self.metrics["espn_teams_tracked"] = len(self.hub.espn_standings) + len(self.hub.espn_womens_standings)
                     self.metrics["espn_history_matches"] = len(self.hub.espn_historical_matches)
                     self._ready = True
@@ -1523,8 +1549,8 @@ class FootballPredictorEngine:
         yo = np.array(y_ou, dtype=int)
         yb = np.array(y_btts, dtype=int)
 
-        # Exponential time-decay weights (recent seasons weighted ~2.5x oldest)
-        time_w = np.exp(np.linspace(-0.90, 0.0, n_samples))
+        # Exponential recency time-decay weights (v8: recent 2025-2026 seasons weighted ~3.5x oldest)
+        time_w = np.exp(np.linspace(-1.25, 0.0, n_samples))
 
         # Chronological 80/20 strictly out-of-sample validation split
         split = int(n_samples * 0.80)
@@ -1673,12 +1699,21 @@ class FootballPredictorEngine:
                 else:
                     ev_profit -= 1.0
 
-        # Over/Under 2.5 3-Model Stacking Ensemble
+        # Over/Under 2.5 4-Model Stacking Ensemble (v8 adds Market-Residual ou_res)
+        mp_o25_col = np.clip(X[:, 38], 0.05, 0.95)
+        Z_ou_all = np.column_stack([np.log(1.0 - mp_o25_col), np.log(mp_o25_col)])
+        Z_ou_tr, Z_ou_val = Z_ou_all[:split], Z_ou_all[split:]
         v_ou1 = SoftmaxLogisticModel(2, l2=best_l2_ou).fit(X_tr_full, yo_tr, w_tr)
         v_ou2 = NeuralNetClassifier(2, hidden=18, l2=35.0, activation="tanh", seed=7).fit(X_tr_full, yo_tr, w_tr)
         v_ou3 = Depth3GBDTNP(2, n_estimators=55, lr=0.055, n_bins=8).fit(X_tr_full, yo_tr, w_tr)
-        val_list_ou = [v_ou1.predict_proba(X_val_full), v_ou2.predict_proba(X_val_full), v_ou3.predict_proba(X_val_full)]
-        self.stack_w_ou = _fit_stacking_weights(yo_val, val_list_ou, floor=0.05)
+        v_ou4 = ResidualLogitLogisticModel(2, l2=140.0).fit(X_tr_full, Z_ou_tr, yo_tr, w_tr)
+        val_list_ou = [
+            v_ou1.predict_proba(X_val_full),
+            v_ou2.predict_proba(X_val_full),
+            v_ou3.predict_proba(X_val_full),
+            v_ou4.predict_proba(X_val_full, Z_ou_val),
+        ]
+        self.stack_w_ou = _fit_stacking_weights(yo_val, val_list_ou, floor=0.04)
         raw_val_ou = sum(wi * pi for wi, pi in zip(self.stack_w_ou, val_list_ou))
         self.temp_ou = _fit_temperature(yo_val, raw_val_ou)
         cal_val_ou = _apply_temperature(raw_val_ou, self.temp_ou)
@@ -1714,17 +1749,20 @@ class FootballPredictorEngine:
         self.ou_lr = SoftmaxLogisticModel(2, l2=best_l2_ou).fit(X_all, yo, time_w)
         self.ou_mlp = NeuralNetClassifier(2, hidden=18, l2=35.0, activation="tanh", seed=7).fit(X_all, yo, time_w)
         self.ou_gbdt = Depth3GBDTNP(2, n_estimators=55, lr=0.055, n_bins=8).fit(X_all, yo, time_w)
+        self.ou_res = ResidualLogitLogisticModel(2, l2=140.0).fit(X_all, Z_ou_all, yo, time_w)
 
         self.btts_lr = SoftmaxLogisticModel(2, l2=best_l2_btts).fit(X_all, yb, time_w)
         self.btts_mlp = NeuralNetClassifier(2, hidden=16, l2=35.0, activation="tanh", seed=23).fit(X_all, yb, time_w)
         self.btts_gbdt = Depth3GBDTNP(2, n_estimators=50, lr=0.055, n_bins=8).fit(X_all, yb, time_w)
 
-        # Half-Time 1X2 (FHA) Ensemble
+        # Half-Time 1X2 (FHA) Ensemble + v8 Dedicated First-Half Over 1.5 Goals (FHL) Ensemble
         acc_ht = 0.0
+        acc_fhl = 0.0
+        val_fhl_o15 = np.full(len(X_val_full), 0.34, dtype=float)
         if len(X_ht) >= 300:
             Xht_s = self.scaler.transform(np.vstack(X_ht))
             yht_arr = np.array(y_ht, dtype=int)
-            w_ht = np.exp(np.linspace(-0.90, 0.0, len(Xht_s)))
+            w_ht = np.exp(np.linspace(-1.25, 0.0, len(Xht_s)))
             sp_ht = int(len(Xht_s) * 0.80)
             best_l2_ht, _ = _select_best_l2(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht], 3, [15.0, 40.0, 90.0], n_folds=5)
             ht1_v = SoftmaxLogisticModel(3, l2=best_l2_ht).fit(Xht_s[:sp_ht], yht_arr[:sp_ht], w_ht[:sp_ht])
@@ -1734,6 +1772,76 @@ class FootballPredictorEngine:
             acc_ht = float(np.mean(np.argmax(_apply_temperature(p_ht_v, self.temp_ht), axis=1) == yht_arr[sp_ht:]))
             self.ht_lr = SoftmaxLogisticModel(3, l2=best_l2_ht).fit(Xht_s, yht_arr, w_ht)
             self.ht_mlp = NeuralNetClassifier(3, hidden=16, l2=32.0, activation="tanh", seed=19).fit(Xht_s, yht_arr, w_ht)
+
+            # v8 FHL Over 1.5 Goals (from sample_matches with valid hthg/htag)
+            fhl_idx = [idx for idx, mm in enumerate(sample_matches) if mm.get("hthg") is not None and mm.get("htag") is not None]
+            if len(fhl_idx) >= 300:
+                fhl_idx_arr = np.array(fhl_idx, dtype=int)
+                y_fhl_all = np.array([1 if (sample_matches[i]["hthg"] + sample_matches[i]["htag"]) >= 2 else 0 for i in fhl_idx], dtype=int)
+                tr_mask_f = fhl_idx_arr < split
+                va_mask_f = fhl_idx_arr >= split
+                if np.sum(tr_mask_f) >= 200 and np.sum(va_mask_f) >= 100:
+                    Xf_tr = sc_val.transform(X[fhl_idx_arr[tr_mask_f]])
+                    yf_tr = y_fhl_all[tr_mask_f]
+                    wf_tr = time_w[fhl_idx_arr[tr_mask_f]]
+                    fhl1_v = SoftmaxLogisticModel(2, l2=45.0).fit(Xf_tr, yf_tr, wf_tr)
+                    fhl2_v = Depth3GBDTNP(2, n_estimators=50, lr=0.055, n_bins=8).fit(Xf_tr, yf_tr, wf_tr)
+                    p_fhl_val_all = 0.55 * fhl1_v.predict_proba(X_val_full) + 0.45 * fhl2_v.predict_proba(X_val_full)
+                    va_local = fhl_idx_arr[va_mask_f] - split
+                    self.temp_fhl = _fit_temperature(y_fhl_all[va_mask_f], p_fhl_val_all[va_local])
+                    cal_fhl_val = _apply_temperature(p_fhl_val_all, self.temp_fhl)
+                    val_fhl_o15 = cal_fhl_val[:, 1]
+                    acc_fhl = float(np.mean(np.argmax(cal_fhl_val[va_local], axis=1) == y_fhl_all[va_mask_f]))
+                    # Refit production FHL on 100%
+                    Xf_all = X_all[fhl_idx_arr]
+                    wf_all = time_w[fhl_idx_arr]
+                    self.fhl_lr = SoftmaxLogisticModel(2, l2=45.0).fit(Xf_all, y_fhl_all, wf_all)
+                    self.fhl_gbdt = Depth3GBDTNP(2, n_estimators=50, lr=0.055, n_bins=8).fit(Xf_all, y_fhl_all, wf_all)
+
+        # v8 Dedicated Asian Handicap (HDC) Residual + GBDT Ensemble (trained on 50k+ real AH lines)
+        acc_hdc_ml = 0.0
+        val_hdc_ml_h: Dict[int, float] = {}
+        hdc_rows_idx: List[int] = []
+        hdc_extra: List[List[float]] = []
+        hdc_z: List[List[float]] = []
+        hdc_y: List[int] = []
+        for idx, mm in enumerate(sample_matches):
+            al, aoh, aoa = mm.get("ah_line"), mm.get("ah_oh"), mm.get("ah_oa")
+            if al is None or not aoh or not aoa or aoh <= 1.0 or aoa <= 1.0:
+                continue
+            adj = (mm["fthg"] - mm["ftag"]) + float(al)
+            if abs(adj) < 0.20:
+                continue  # skip exact pushes
+            ph = float(np.clip(devig_odds([float(aoh), float(aoa)])[0], 0.05, 0.95))
+            hdc_rows_idx.append(idx)
+            hdc_extra.append([float(al), ph])
+            hdc_z.append([math.log(1.0 - ph), math.log(ph)])
+            hdc_y.append(1 if adj > 0 else 0)
+
+        if len(hdc_rows_idx) >= 500:
+            h_idx_arr = np.array(hdc_rows_idx, dtype=int)
+            h_ext_arr = np.array(hdc_extra, dtype=float)
+            h_z_arr = np.array(hdc_z, dtype=float)
+            h_y_arr = np.array(hdc_y, dtype=int)
+            tr_m_h = h_idx_arr < split
+            va_m_h = h_idx_arr >= split
+            if np.sum(tr_m_h) >= 300 and np.sum(va_m_h) >= 150:
+                Xh_tr = np.hstack([sc_val.transform(X[h_idx_arr[tr_m_h]]), h_ext_arr[tr_m_h]])
+                Xh_va = np.hstack([sc_val.transform(X[h_idx_arr[va_m_h]]), h_ext_arr[va_m_h]])
+                wh_tr = time_w[h_idx_arr[tr_m_h]]
+                hdc1_v = ResidualLogitLogisticModel(2, l2=140.0).fit(Xh_tr, h_z_arr[tr_m_h], h_y_arr[tr_m_h], wh_tr)
+                hdc2_v = Depth3GBDTNP(2, n_estimators=55, lr=0.055, n_bins=8).fit(Xh_tr, h_y_arr[tr_m_h], wh_tr)
+                p_hdc_va = 0.62 * hdc1_v.predict_proba(Xh_va, h_z_arr[va_m_h]) + 0.38 * hdc2_v.predict_proba(Xh_va)
+                self.temp_hdc = _fit_temperature(h_y_arr[va_m_h], p_hdc_va)
+                cal_hdc_va = _apply_temperature(p_hdc_va, self.temp_hdc)
+                acc_hdc_ml = float(np.mean(np.argmax(cal_hdc_va, axis=1) == h_y_arr[va_m_h]))
+                for loc_i, orig_i in enumerate(h_idx_arr[va_m_h]):
+                    val_hdc_ml_h[int(orig_i - split)] = float(cal_hdc_va[loc_i, 1])
+                # Refit production HDC on 100%
+                Xh_all = np.hstack([X_all[h_idx_arr], h_ext_arr])
+                wh_all = time_w[h_idx_arr]
+                self.hdc_res = ResidualLogitLogisticModel(2, l2=140.0).fit(Xh_all, h_z_arr, h_y_arr, wh_all)
+                self.hdc_gbdt = Depth3GBDTNP(2, n_estimators=55, lr=0.055, n_bins=8).fit(Xh_all, h_y_arr, wh_all)
 
         # Corner Total Regression
         corn_mae = 0.0
@@ -1765,12 +1873,14 @@ class FootballPredictorEngine:
             eval_ah_fn=evaluate_asian_handicap,
             corner_pmf_fn=corner_nbinom_pmf,
             eval_hilo_fn=evaluate_hilo_dist,
+            cal_fhl_o15=val_fhl_o15,
+            hdc_ml_h_map=val_hdc_ml_h,
         )
         self._load_calibrators_from_report(bt_report)
 
         self.metrics = {
-            "status": "trained_v7",
-            "ensemble_models": 7,
+            "status": "trained_v8",
+            "ensemble_models": 10,
             "wf_cv_folds": 5,
             "wf_cv_log_loss_1x2": round(wf_cv_ll_1x2, 4),
             "wf_cv_log_loss_residual": round(wf_cv_ll_res, 4),
@@ -1798,6 +1908,8 @@ class FootballPredictorEngine:
             "val_log_loss_ou25": round(ll_ou, 4),
             "val_accuracy_btts": round(acc_btts * 100.0, 1),
             "val_accuracy_ht": round(acc_ht * 100.0, 1),
+            "val_accuracy_fhl": round(acc_fhl * 100.0, 1),
+            "val_accuracy_hdc_ml": round(acc_hdc_ml * 100.0, 1),
             "val_corner_mae": round(corn_mae, 2),
             "val_ev_bets": ev_bets,
             "val_ev_hit_rate": round((ev_wins / ev_bets) * 100.0, 1) if ev_bets else 0.0,
@@ -1862,6 +1974,22 @@ class FootballPredictorEngine:
                     "ht_mlp_W1": self.ht_mlp.W1, "ht_mlp_b1": self.ht_mlp.b1,
                     "ht_mlp_W2": self.ht_mlp.W2, "ht_mlp_b2": self.ht_mlp.b2,
                 })
+            if self.ou_res:
+                payload.update({"ou_res_W": self.ou_res.W, "ou_res_b": self.ou_res.b})
+            if self.fhl_lr and self.fhl_gbdt:
+                payload.update({
+                    "fhl_lr_W": self.fhl_lr.W, "fhl_lr_b": self.fhl_lr.b,
+                    "fhl_gb_init": self.fhl_gbdt.init_logits,
+                    "fhl_gb_sf": self.fhl_gbdt.split_feat, "fhl_gb_st": self.fhl_gbdt.split_thresh,
+                    "fhl_gb_lv": self.fhl_gbdt.leaf_vals,
+                })
+            if self.hdc_res and self.hdc_gbdt:
+                payload.update({
+                    "hdc_res_W": self.hdc_res.W, "hdc_res_b": self.hdc_res.b,
+                    "hdc_gb_init": self.hdc_gbdt.init_logits,
+                    "hdc_gb_sf": self.hdc_gbdt.split_feat, "hdc_gb_st": self.hdc_gbdt.split_thresh,
+                    "hdc_gb_lv": self.hdc_gbdt.leaf_vals,
+                })
             if self.corn_reg:
                 payload.update({"corn_w": self.corn_reg.w, "corn_b": np.array([self.corn_reg.b])})
             np.savez(MODEL_CACHE_PATH, **payload)
@@ -1874,6 +2002,8 @@ class FootballPredictorEngine:
                     "temp_ou": self.temp_ou,
                     "temp_btts": self.temp_btts,
                     "temp_ht": self.temp_ht,
+                    "temp_fhl": self.temp_fhl,
+                    "temp_hdc": self.temp_hdc,
                     "steam_weight": self.steam_weight,
                     "metrics": self.metrics,
                 }, f)
@@ -1896,6 +2026,8 @@ class FootballPredictorEngine:
         self.temp_ou = float(meta.get("temp_ou", 1.0))
         self.temp_btts = float(meta.get("temp_btts", 1.0))
         self.temp_ht = float(meta.get("temp_ht", 1.0))
+        self.temp_fhl = float(meta.get("temp_fhl", 1.0))
+        self.temp_hdc = float(meta.get("temp_hdc", 1.0))
         self.steam_weight = float(meta.get("steam_weight", 0.35))
         self.metrics = meta["metrics"]
 
@@ -1954,6 +2086,21 @@ class FootballPredictorEngine:
             self.ht_mlp.W1, self.ht_mlp.b1, self.ht_mlp.W2, self.ht_mlp.b2 = (
                 w["ht_mlp_W1"], w["ht_mlp_b1"], w["ht_mlp_W2"], w["ht_mlp_b2"]
             )
+        if "ou_res_W" in w:
+            self.ou_res = ResidualLogitLogisticModel(2)
+            self.ou_res.W, self.ou_res.b = w["ou_res_W"], w["ou_res_b"]
+        if "fhl_lr_W" in w:
+            self.fhl_lr = SoftmaxLogisticModel(2)
+            self.fhl_lr.W, self.fhl_lr.b = w["fhl_lr_W"], w["fhl_lr_b"]
+            self.fhl_gbdt = Depth3GBDTNP(2, n_estimators=w["fhl_gb_sf"].shape[0], lr=0.055)
+            self.fhl_gbdt.init_logits = w["fhl_gb_init"]
+            self.fhl_gbdt.split_feat, self.fhl_gbdt.split_thresh, self.fhl_gbdt.leaf_vals = w["fhl_gb_sf"], w["fhl_gb_st"], w["fhl_gb_lv"]
+        if "hdc_res_W" in w:
+            self.hdc_res = ResidualLogitLogisticModel(2)
+            self.hdc_res.W, self.hdc_res.b = w["hdc_res_W"], w["hdc_res_b"]
+            self.hdc_gbdt = Depth3GBDTNP(2, n_estimators=w["hdc_gb_sf"].shape[0], lr=0.055)
+            self.hdc_gbdt.init_logits = w["hdc_gb_init"]
+            self.hdc_gbdt.split_feat, self.hdc_gbdt.split_thresh, self.hdc_gbdt.leaf_vals = w["hdc_gb_sf"], w["hdc_gb_st"], w["hdc_gb_lv"]
         if "corn_w" in w:
             self.corn_reg = RidgeRegressorNP()
             self.corn_reg.w = w["corn_w"]
@@ -2132,7 +2279,8 @@ class FootballPredictorEngine:
         sp_o25 = float(np.sum(stat_mat[(i_idx + j_idx) > 2.5]))
 
         # Run 7-Model Regime-Specialized Stacking Ensemble (incl. Model 7 Residual Logit-Offset)
-        ml_1x2 = ml_o25 = ml_btts = ml_ht = ml_corn_pred = None
+        ml_1x2 = ml_o25 = ml_btts = ml_ht = ml_corn_pred = ml_fhl_o15 = None
+        feats_full_live = None
         is_fav_regime = max(mp_h, mp_a) >= FAV_REGIME_THRESHOLD
         regime_label = "強弱熱門模型" if is_fav_regime else "焦灼均勢模型"
         consensus_info = {
@@ -2150,6 +2298,7 @@ class FootballPredictorEngine:
                 h_hist, a_hist, fd_lg, oh, od, oa, oo_25, ou_25, match.get("kickOffTime")
             )
             feats_full = self.scaler.transform(raw_feats.reshape(1, -1))
+            feats_full_live = feats_full
             feats_1x2 = self.scaler_1x2.transform(raw_feats[self.active_mask_1x2].reshape(1, -1))
             feats_i = self.scaler_inter.transform(_augment_interactions(raw_feats.reshape(1, -1)))
             z_mkt_1 = _market_logits_from_raw_X(raw_feats.reshape(1, -1))
@@ -2217,12 +2366,27 @@ class FootballPredictorEngine:
             }
 
             wo = self.stack_w_ou
-            raw_ou = (
-                wo[0] * self.ou_lr.predict_proba(feats_full)
-                + wo[1] * self.ou_mlp.predict_proba(feats_full)
-                + wo[2] * self.ou_gbdt.predict_proba(feats_full)
-            )
+            if self.ou_res is not None and len(wo) == 4:
+                mp_o25_v = float(np.clip(raw_feats[38], 0.05, 0.95))
+                z_ou_v = np.array([[math.log(1.0 - mp_o25_v), math.log(mp_o25_v)]], dtype=float)
+                raw_ou = (
+                    wo[0] * self.ou_lr.predict_proba(feats_full)
+                    + wo[1] * self.ou_mlp.predict_proba(feats_full)
+                    + wo[2] * self.ou_gbdt.predict_proba(feats_full)
+                    + wo[3] * self.ou_res.predict_proba(feats_full, z_ou_v)
+                )
+            else:
+                raw_ou = (
+                    wo[0] * self.ou_lr.predict_proba(feats_full)
+                    + wo[1] * self.ou_mlp.predict_proba(feats_full)
+                    + wo[2] * self.ou_gbdt.predict_proba(feats_full)
+                )
             ml_o25 = float(_apply_temperature(raw_ou, self.temp_ou)[0, 1])
+
+            ml_fhl_o15 = None
+            if self.fhl_lr is not None and self.fhl_gbdt is not None:
+                raw_fhl = 0.55 * self.fhl_lr.predict_proba(feats_full) + 0.45 * self.fhl_gbdt.predict_proba(feats_full)
+                ml_fhl_o15 = float(_apply_temperature(raw_fhl, self.temp_fhl)[0, 1])
 
             wb = self.stack_w_btts
             raw_bt = (
@@ -2403,6 +2567,17 @@ class FootballPredictorEngine:
             exp_ht_a = exp_away_goals * 0.44 * tactical_matchup["ht_goal_mult"]
         exp_ht_h = float(np.clip(exp_ht_h, 0.18, 2.2))
         exp_ht_a = float(np.clip(exp_ht_a, 0.15, 2.0))
+        # v8: anchor HT goal mean using dedicated 60k-match FHL Over 1.5 ML model
+        if ml_fhl_o15 is not None and 0.12 <= ml_fhl_o15 <= 0.72:
+            # Solve Poisson P(G >= 2) = 1 - (1 + lam)*exp(-lam) = ml_fhl_o15
+            def _fhl_obj(lam: float) -> float:
+                return ((1.0 - (1.0 + lam) * math.exp(-lam)) - ml_fhl_o15) ** 2
+            lam_ml = float(minimize_scalar(_fhl_obj, bounds=(0.45, 2.8), method="bounded").x)
+            cur_tot = max(exp_ht_h + exp_ht_a, 0.35)
+            blended_tot = 0.55 * lam_ml + 0.45 * cur_tot
+            scale_ht = blended_tot / cur_tot
+            exp_ht_h = float(np.clip(exp_ht_h * scale_ht, 0.18, 2.2))
+            exp_ht_a = float(np.clip(exp_ht_a * scale_ht, 0.15, 2.0))
         ht_mat_fhl = dixon_coles_matrix(exp_ht_h, exp_ht_a, rho=-0.05, max_g=MAX_HALF_GOALS)
         ht_goal_pmf = np.zeros(2 * MAX_HALF_GOALS + 1, dtype=float)
         for gi in range(MAX_HALF_GOALS + 1):
@@ -2457,10 +2632,27 @@ class FootballPredictorEngine:
         hdc_analysis = []
         for ln in (odds.get("HDC") or [])[:4]:
             cond = ln["condition"]
+            ah_vals_ln = parse_line_condition(cond)
+            ah_avg_ln = (sum(ah_vals_ln) / len(ah_vals_ln)) if ah_vals_ln else None
+            hdc_ml_h_prob = None
+            if (
+                feats_full_live is not None and self.hdc_res is not None and self.hdc_gbdt is not None
+                and ah_avg_ln is not None and ln.get("H") and ln.get("A")
+                and float(ln["H"]) > 1.0 and float(ln["A"]) > 1.0
+            ):
+                ph_mkt = float(np.clip(devig_odds([float(ln["H"]), float(ln["A"])])[0], 0.05, 0.95))
+                xh_live = np.hstack([feats_full_live, np.array([[ah_avg_ln, ph_mkt]], dtype=float)])
+                zh_live = np.array([[math.log(1.0 - ph_mkt), math.log(ph_mkt)]], dtype=float)
+                p_hl = 0.62 * self.hdc_res.predict_proba(xh_live, zh_live) + 0.38 * self.hdc_gbdt.predict_proba(xh_live)
+                hdc_ml_h_prob = float(_apply_temperature(p_hl, self.temp_hdc)[0, 1])
+
             for side, team_name in [("H", home_ch), ("A", away_ch)]:
                 od = ln[side]
                 res = evaluate_asian_handicap(final_mat, cond, side, od)
                 raw_eff = res["eff_win_prob"] / 100.0
+                if hdc_ml_h_prob is not None:
+                    ml_side_p = hdc_ml_h_prob if side == "H" else (1.0 - hdc_ml_h_prob)
+                    raw_eff = 0.55 * ml_side_p + 0.45 * raw_eff
                 cal_eff = self._calibrate_prob("HDC", raw_eff)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
@@ -2538,7 +2730,7 @@ class FootballPredictorEngine:
                 od = ln[side]
                 res = evaluate_hilo_dist(ht_goal_pmf, cond, side, od)
                 raw_eff = res["eff_win_prob"] / 100.0
-                cal_eff = self._calibrate_prob("HIL", raw_eff)
+                cal_eff = self._calibrate_prob("FHL", raw_eff) if "FHL" in self.calibrators else self._calibrate_prob("HIL", raw_eff)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 item = {

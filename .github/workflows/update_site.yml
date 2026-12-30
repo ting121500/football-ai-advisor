@@ -30,19 +30,19 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Restore weekly 8-season dataset, ESPN history, and trained v7 ML weights
+      - name: Restore weekly 8-season dataset, ESPN history, and trained v8 ML weights
         uses: actions/cache@v4
         with:
           path: |
             data_cache/fd_historical_v5.json.gz
             data_cache/espn_history_v6.json.gz
-            data_cache/ml_ensemble_v7.npz
-            data_cache/ml_ensemble_v7.json
-            data_cache/calibration_v7.json
-          key: ml-v7-${{ steps.week.outputs.key }}-${{ hashFiles('backend/predictor.py', 'backend/data_fetcher.py', 'backend/tracker.py', 'backend/backtest.py') }}
+            data_cache/ml_ensemble_v8.npz
+            data_cache/ml_ensemble_v8.json
+            data_cache/calibration_v8.json
+          key: ml-v8-${{ steps.week.outputs.key }}-${{ hashFiles('backend/predictor.py', 'backend/data_fetcher.py', 'backend/tracker.py', 'backend/backtest.py') }}
           restore-keys: |
-            ml-v7-${{ steps.week.outputs.key }}-
-            ml-v7-
+            ml-v8-${{ steps.week.outputs.key }}-
+            ml-v8-
 
       - name: Install dependencies
         run: pip install -r requirements.txt

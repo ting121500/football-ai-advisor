@@ -223,7 +223,7 @@ function renderStateBox(title, desc, actionLabel = "", actionId = "") {
 
 function updateStatusBanner() {
   const updTime = fmtHktTime(state.snapshotFetchedAt);
-  els.statusLine.textContent = updTime ? `v7 · 更新：${updTime}` : "v7";
+  els.statusLine.textContent = updTime ? `v8 · 更新：${updTime}` : "v8";
 }
 
 async function fetchStaticSnapshot() {
@@ -255,7 +255,7 @@ async function fetchMatches(refresh = false) {
     renderLeaguePills();
     renderMatchList();
   } catch (err) {
-    els.statusLine.textContent = "v7 · 連線失敗";
+    els.statusLine.textContent = "v8 · 連線失敗";
     els.matchList.innerHTML = renderStateBox(
       "無法讀取即時賽事",
       err.message || "請檢查網絡連線後再試。",
@@ -677,9 +677,9 @@ async function showTracker() {
     const mktBase = bt?.market_baseline || null;
     const btMarkets = bt?.markets || null;
 
-    const mkNames = { HAD: "主客和 (HAD)", HDC: "讓球盤 (HDC)", HIL: "入球大細 2.5 (HIL)", CHL: "角球大細 (CHL)" };
+    const mkNames = { HAD: "主客和 (HAD)", HDC: "讓球盤 (HDC)", HIL: "入球大細 2.5 (HIL)", FHL: "半場入球大細 1.5 (FHL)", CHL: "角球大細 (CHL)" };
     const btRowsHtml = btMarkets
-      ? ["HAD", "HDC", "HIL", "CHL"]
+      ? ["HAD", "HDC", "HIL", "FHL", "CHL"]
           .map((mk) => {
             const r = btMarkets[mk];
             if (!r) return "";
@@ -712,7 +712,7 @@ async function showTracker() {
             mktBase && mktBase.mkt_log_loss_1x2
               ? `<div class="kpi-row u-mb-16">
                   <div class="kpi-cell">
-                    <div class="kpi-label">ML v7 Log-Loss</div>
+                    <div class="kpi-label">ML v8 Log-Loss</div>
                     <div class="kpi-value is-accent">${mktBase.ml_log_loss_1x2}</div>
                   </div>
                   <div class="kpi-cell">
