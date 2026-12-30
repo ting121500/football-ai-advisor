@@ -617,8 +617,10 @@ def _parse_hkjc_pools(fo_pools: List[Dict[str, Any]]) -> Dict[str, Any]:
         "HAD": None,
         "HDC": [],
         "HIL": [],
+        "FHL": [],
         "CRS": [],
         "CHL": [],
+        "FCH": [],
         "HFT": [],
         "FHA": None,
     }
@@ -665,7 +667,7 @@ def _parse_hkjc_pools(fo_pools: List[Dict[str, Any]]) -> Dict[str, Any]:
                     })
             parsed["HDC"].sort(key=lambda x: (not x["main"], x["condition"]))
 
-        elif otype in ("HIL", "CHL"):
+        elif otype in ("HIL", "CHL", "FHL", "FCH"):
             for ln in lines:
                 cond = ln.get("condition")
                 if not cond:
@@ -795,7 +797,7 @@ class FootballDataHub:
             async with httpx.AsyncClient(timeout=22.0) as client:
                 batch_a, batch_b = await asyncio.gather(
                     self._query_hkjc_batch(client, ["HAD", "HDC", "HIL", "CRS"]),
-                    self._query_hkjc_batch(client, ["CHL", "HFT", "FHA"]),
+                    self._query_hkjc_batch(client, ["CHL", "HFT", "FHA", "FHL", "FCH"]),
                     return_exceptions=True,
                 )
 
@@ -1484,7 +1486,7 @@ class FootballDataHub:
                     for m in matches:
                         mid = str(m.get("id") or "")
                         res_list = m.get("results") or []
-                        ft_h = ft_a = ht_h = ht_a = corners_tot = None
+                        ft_h = ft_a = ht_h = ht_a = corners_tot = ht_corners_tot = None
                         for row in res_list:
                             rt = row.get("resultType")
                             st_id = row.get("stageId")
@@ -1495,8 +1497,11 @@ class FootballDataHub:
                                     ht_h, ht_a = int(hr), int(ar)
                                 elif st_id == 5:
                                     ft_h, ft_a = int(hr), int(ar)
-                            elif rt == 2 and st_id == 5 and hr is not None and ar is not None and hr >= 0 and ar >= 0:
-                                corners_tot = int(hr) + int(ar)
+                            elif rt == 2 and hr is not None and ar is not None and hr >= 0 and ar >= 0:
+                                if st_id == 3:
+                                    ht_corners_tot = int(hr) + int(ar)
+                                elif st_id == 5:
+                                    corners_tot = int(hr) + int(ar)
                         if mid and ft_h is not None and ft_a is not None:
                             out[mid] = {
                                 "id": mid,
@@ -1506,6 +1511,7 @@ class FootballDataHub:
                                 "ht_h": ht_h,
                                 "ht_a": ht_a,
                                 "corners_total": corners_tot,
+                                "ht_corners_total": ht_corners_tot,
                             }
                     total_avail = int(((data.get("matchNumByDate") or {}).get("total")) or 0)
                     if start_idx + 19 >= total_avail:

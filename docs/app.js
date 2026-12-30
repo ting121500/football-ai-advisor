@@ -1185,7 +1185,9 @@ function renderMatchAnalysis(d) {
   const hadRows = buildRows(d.markets.HAD.options, d.markets.HAD.best, false);
   const hdcRows = buildRows(d.markets.HDC.options, d.markets.HDC.best, true);
   const hilRows = buildRows(d.markets.HIL.options, d.markets.HIL.best, true);
+  const fhlRows = buildRows((d.markets.FHL || {}).options, (d.markets.FHL || {}).best, true);
   const chlRows = buildRows(d.markets.CHL.options, d.markets.CHL.best, true);
+  const fchRows = buildRows((d.markets.FCH || {}).options, (d.markets.FCH || {}).best, true);
   const fhaRows = buildRows(d.markets.FHA.options, d.markets.FHA.best, false);
 
   const renderScoreCells = (items, isValue = false, labelKey = "score", valueTag = "") =>
@@ -1366,6 +1368,7 @@ function renderMatchAnalysis(d) {
         ${t.congestion_14d !== null && t.congestion_14d !== undefined ? `<div class="stat-line"><span>近 14 日賽程</span><span>${t.congestion_14d} 場</span></div>` : ""}
         ${t.tsr_pct !== null && t.tsr_pct !== undefined ? `<div class="stat-line"><span>近 5 場射門佔比 (TSR)</span><span>${t.tsr_pct}%</span></div>` : ""}
         ${t.avg_cards !== null && t.avg_cards !== undefined ? `<div class="stat-line"><span>場均紀律牌數</span><span>${t.avg_cards}</span></div>` : ""}
+        ${t.tactical_style && t.tactical_style !== "未分類" && t.tactical_style !== "樣本不足" ? `<div class="stat-line"><span>戰術風格</span><span>${esc(t.tactical_style)}</span></div>` : ""}
         ${t.stakes ? `<div class="stat-line"><span>戰意評估</span><span>${esc(t.stakes.label)}</span></div>` : ""}
         ${t.avg_corners_for !== null && t.avg_corners_for !== undefined ? `<div class="stat-line"><span>場均開出角球</span><span>${t.avg_corners_for} 個</span></div>` : ""}
         ${t.elo ? `<div class="stat-line"><span>實力評分 (Elo)</span><span>${t.elo}</span></div>` : `<div class="stat-line"><span>模型推算勝率</span><span>${t.implied_win_pct ?? "-"}%</span></div>`}
@@ -1571,7 +1574,7 @@ function renderMatchAnalysis(d) {
         return `
           <div class="af-box" aria-label="全因素拍板評分">
             <div class="af-head">
-              <div class="af-title">全因素拍板 <span class="u-meta-muted u-ml-8">已核對 ${af.available_count}/8 項 · ${esc(af.action_label)}</span></div>
+              <div class="af-title">全因素拍板 <span class="u-meta-muted u-ml-8">已核對 ${af.available_count}/${af.factors.length} 項 · ${esc(af.action_label)}</span></div>
               <div class="u-row-8">
                 <span class="tag ${scoreCls} mono">綜合 ${af.composite_score}/100</span>
                 <span class="u-meta-muted mono">${af.positive_count} 利好 · ${af.risk_count} 風險</span>
@@ -1602,7 +1605,7 @@ function renderMatchAnalysis(d) {
     <section class="panel">
       <div class="panel-head">
         <h3 class="panel-title">全場機率與預期指標</h3>
-        <span class="panel-sub">預期比數 ${p.expected_home_goals} : ${p.expected_away_goals}</span>
+        <span class="panel-sub">預期比數 ${p.expected_home_goals} : ${p.expected_away_goals}${p.expected_ht_goals !== undefined ? ` · 半場 ${p.expected_ht_goals} 球 / ${p.expected_ht_corners ?? "-"} 角` : ""}</span>
       </div>
       <div class="prob-bar" aria-label="主和客機率分佈">
         <div class="pb-h" style="width:${p.home_win}%">${p.home_win >= 14 ? `主 ${fmtPct(p.home_win)}` : ""}</div>
@@ -1634,7 +1637,11 @@ function renderMatchAnalysis(d) {
 
       ${hilRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">入球大細 (HIL)</h3>${d.markets.HIL.best ? `<span class="panel-sub">${esc(d.markets.HIL.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>球數線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${hilRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>入球大細 (HIL)</span><span>暫未開盤</span></div>`}
 
+      ${fhlRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場入球大細 (FHL)</h3>${(d.markets.FHL || {}).best ? `<span class="panel-sub">${esc(d.markets.FHL.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場球數線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${fhlRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場入球大細 (FHL)</span><span>暫未開盤</span></div>`}
+
       ${chlRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">角球大細 (CHL)</h3>${d.markets.CHL.best ? `<span class="panel-sub">${esc(d.markets.CHL.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>角球線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${chlRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>角球大細 (CHL)</span><span>暫未開盤</span></div>`}
+
+      ${fchRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場角球大細 (FCH)</h3>${(d.markets.FCH || {}).best ? `<span class="panel-sub">${esc(d.markets.FCH.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場角球線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${fchRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場角球大細 (FCH)</span><span>暫未開盤</span></div>`}
 
       ${fhaRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場主客和 (FHA)</h3>${d.markets.FHA.best ? `<span class="panel-sub">${esc(d.markets.FHA.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場選項</th><th class="is-num">賠率</th><th class="is-num">勝率</th><th class="is-num">EV</th></tr></thead><tbody>${fhaRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場主客和 (FHA)</span><span>暫未開盤</span></div>`}
 

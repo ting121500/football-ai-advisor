@@ -242,6 +242,7 @@ def settle_bet(
     ht_h: Optional[int] = None,
     ht_a: Optional[int] = None,
     corners_total: Optional[int] = None,
+    ht_corners_total: Optional[int] = None,
 ) -> Tuple[Optional[str], Optional[float]]:
     """
     Settle a single bet against official FT/HT/Corner results.
@@ -278,12 +279,20 @@ def settle_bet(
         net = round(total_ret - 1.0, 3)
         return _classify_net(net, odds), net
 
-    if m in ("HIL", "CHL"):
+    if m in ("HIL", "CHL", "FHL", "FCH"):
         vals = _parse_line_vals(line or "")
         if not vals:
             return None, None
         if m == "HIL":
             tot = ft_h + ft_a
+        elif m == "FHL":
+            if ht_h is None or ht_a is None:
+                return None, None
+            tot = ht_h + ht_a
+        elif m == "FCH":
+            if ht_corners_total is None or ht_corners_total < 0:
+                return None, None
+            tot = ht_corners_total
         else:
             if corners_total is None or corners_total < 0:
                 return None, None
@@ -416,7 +425,7 @@ class PredictionTracker:
             pool = odds.get(mk) or {}
             v = pool.get(sd)
             return float(v) if v and float(v) > 1.0 else None
-        if mk in ("HDC", "HIL", "CHL"):
+        if mk in ("HDC", "HIL", "CHL", "FHL", "FCH"):
             lines = odds.get(mk) or []
             for ln in lines:
                 if line is None or str(ln.get("condition") or "").strip() == str(line).strip():
@@ -468,7 +477,8 @@ class PredictionTracker:
             outcome, profit = settle_bet(
                 e["market"], e["side"], e.get("line"), float(e["odds"]),
                 int(res["ft_h"]), int(res["ft_a"]),
-                res.get("ht_h"), res.get("ht_a"), res.get("corners_total"),
+                res.get("ht_h"), res.get("ht_a"),
+                res.get("corners_total"), res.get("ht_corners_total"),
             )
             if outcome is None:
                 continue

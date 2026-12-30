@@ -2322,7 +2322,17 @@ class FootballPredictorEngine:
 
         s123 = max(final_h + final_d + final_a, 1e-6)
         final_h, final_d, final_a = final_h / s123, final_d / s123, final_a / s123
-        final_o25 = float(np.clip(final_o25, 0.10, 0.90))
+        # Tactical Style Matchup Engine (objective shot/TSR/conversion/corner archetypes)
+        prof_state = self.state if has_full_hist else (self.espn_state if has_espn_hist else self.state)
+        prof_h_key = h_hist if has_full_hist else (h_espn_hist if has_espn_hist else None)
+        prof_a_key = a_hist if has_full_hist else (a_espn_hist if has_espn_hist else None)
+        h_tac = self._classify_tactical_style(prof_h_key, prof_state)
+        a_tac = self._classify_tactical_style(prof_a_key, prof_state)
+        tactical_matchup = self._evaluate_tactical_matchup(h_tac, a_tac, home_ch, away_ch)
+
+        blend_lh = max(0.35, blend_lh * tactical_matchup["goal_mult_h"])
+        blend_la = max(0.35, blend_la * tactical_matchup["goal_mult_a"])
+        final_o25 = float(np.clip(final_o25 + tactical_matchup["o25_nudge"], 0.10, 0.90))
 
         base_mat = dixon_coles_matrix(blend_lh, blend_la)
         final_mat = calibrate_matrix_to_probs(base_mat, final_h, final_d, final_a, final_o25)
@@ -2379,7 +2389,44 @@ class FootballPredictorEngine:
             exp_corners = mkt_corn_mu
         else:
             exp_corners = 9.8
+        exp_corners = round(float(np.clip(exp_corners * tactical_matchup["corn_mult"], 6.0, 15.5)), 2)
         corn_pmf = corner_nbinom_pmf(exp_corners)
+
+        # First-Half Goals PMF (FHL) & First-Half Corners PMF (FCH)
+        if has_full_hist:
+            ht_lh_stat = 0.52 * self.state.ht_att_home[h_hist] + 0.48 * self.state.ht_def_away[a_hist]
+            ht_la_stat = 0.52 * self.state.ht_att_away[a_hist] + 0.48 * self.state.ht_def_home[h_hist]
+            exp_ht_h = (0.45 * ht_lh_stat + 0.55 * (exp_home_goals * 0.44)) * tactical_matchup["ht_goal_mult"]
+            exp_ht_a = (0.45 * ht_la_stat + 0.55 * (exp_away_goals * 0.44)) * tactical_matchup["ht_goal_mult"]
+        else:
+            exp_ht_h = exp_home_goals * 0.44 * tactical_matchup["ht_goal_mult"]
+            exp_ht_a = exp_away_goals * 0.44 * tactical_matchup["ht_goal_mult"]
+        exp_ht_h = float(np.clip(exp_ht_h, 0.18, 2.2))
+        exp_ht_a = float(np.clip(exp_ht_a, 0.15, 2.0))
+        ht_mat_fhl = dixon_coles_matrix(exp_ht_h, exp_ht_a, rho=-0.05, max_g=MAX_HALF_GOALS)
+        ht_goal_pmf = np.zeros(2 * MAX_HALF_GOALS + 1, dtype=float)
+        for gi in range(MAX_HALF_GOALS + 1):
+            for gj in range(MAX_HALF_GOALS + 1):
+                ht_goal_pmf[gi + gj] += ht_mat_fhl[gi, gj]
+        exp_ht_goals = round(exp_ht_h + exp_ht_a, 2)
+
+        fch_lines = odds.get("FCH") or []
+        mkt_ht_corn_mu = None
+        if fch_lines:
+            main_fch = fch_lines[0]
+            fc_vals = parse_line_condition(main_fch["condition"])
+            if fc_vals:
+                p_fc_over = devig_odds([main_fch["H"], main_fch["L"]])[0]
+                mkt_ht_corn_mu = infer_corner_mean_from_line(sum(fc_vals) / len(fc_vals), p_fc_over)
+        stat_ht_corn_mu = exp_corners * 0.465 * tactical_matchup["ht_corn_mult"]
+        if mkt_ht_corn_mu is not None and stat_corn_mu is not None:
+            exp_ht_corners = 0.50 * stat_ht_corn_mu + 0.50 * mkt_ht_corn_mu
+        elif mkt_ht_corn_mu is not None:
+            exp_ht_corners = 0.35 * stat_ht_corn_mu + 0.65 * mkt_ht_corn_mu
+        else:
+            exp_ht_corners = stat_ht_corn_mu
+        exp_ht_corners = round(float(np.clip(exp_ht_corners, 2.8, 7.8)), 2)
+        ht_corn_pmf = corner_nbinom_pmf(exp_ht_corners)
 
         # Evaluate All 7 Markets (with PAV Isotonic Calibration & Backtest Gating)
         candidates: List[Dict[str, Any]] = []
@@ -2484,6 +2531,48 @@ class FootballPredictorEngine:
                     "fair_odds": round(1.0 / max(prob, 0.01), 2), "ev": round(ev, 1),
                 })
 
+        fhl_analysis = []
+        for ln in (odds.get("FHL") or [])[:4]:
+            cond = ln["condition"]
+            for side, side_ch in [("H", "大"), ("L", "細")]:
+                od = ln[side]
+                res = evaluate_hilo_dist(ht_goal_pmf, cond, side, od)
+                raw_eff = res["eff_win_prob"] / 100.0
+                cal_eff = self._calibrate_prob("HIL", raw_eff)
+                push_p = res["push_prob"] / 100.0
+                cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
+                item = {
+                    "market": "FHL", "market_ch": "半場入球大細", "line": cond, "main": ln.get("main", False),
+                    "side": side, "selection": f"半場入球{side_ch} ({cond}球)",
+                    "odds": od, "prob": round(cal_eff * 100.0, 1), "raw_prob": res["eff_win_prob"],
+                    "raw_win_prob": res["win_prob"], "push_prob": res["push_prob"],
+                    "fair_odds": round(1.0 / max(cal_eff, 0.01), 2), "ev": round(cal_ev, 1),
+                }
+                fhl_analysis.append(item)
+                if ln.get("main") and abs(cal_ev) < 22:
+                    candidates.append(item)
+
+        fch_analysis = []
+        for ln in fch_lines[:4]:
+            cond = ln["condition"]
+            for side, side_ch in [("H", "大"), ("L", "細")]:
+                od = ln[side]
+                res = evaluate_hilo_dist(ht_corn_pmf, cond, side, od)
+                raw_eff = res["eff_win_prob"] / 100.0
+                cal_eff = self._calibrate_prob("CHL", raw_eff)
+                push_p = res["push_prob"] / 100.0
+                cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
+                item = {
+                    "market": "FCH", "market_ch": "半場角球大細", "line": cond, "main": ln.get("main", False),
+                    "side": side, "selection": f"半場角球{side_ch} ({cond}個)",
+                    "odds": od, "prob": round(cal_eff * 100.0, 1), "raw_prob": res["eff_win_prob"],
+                    "raw_win_prob": res["win_prob"], "push_prob": res["push_prob"],
+                    "fair_odds": round(1.0 / max(cal_eff, 0.01), 2), "ev": round(cal_ev, 1),
+                }
+                fch_analysis.append(item)
+                if ln.get("main") and stat_corn_mu is not None and abs(cal_ev) < 22:
+                    candidates.append(item)
+
         hft_probs = compute_hft_matrix(exp_home_goals, exp_away_goals, ht_probs, (final_h, final_d, final_a))
         hft_odds_map = {x["code"]: x["odds"] for x in (odds.get("HFT") or [])}
         hft_all = []
@@ -2508,9 +2597,6 @@ class FootballPredictorEngine:
         value_scores = sorted([x for x in crs_all if x["odds"] and x["prob"] >= 4.5], key=lambda x: x["ev"] if x["ev"] is not None else -999, reverse=True)[:2]
 
         fd_lg_for_gate = HKJC_TO_FD_LEAGUE.get(tourn_code) or (self.state.team_league.get(h_hist) if h_hist else None)
-        prof_state = self.state if has_full_hist else (self.espn_state if has_espn_hist else self.state)
-        prof_h_key = h_hist if has_full_hist else (h_espn_hist if has_espn_hist else None)
-        prof_a_key = a_hist if has_full_hist else (a_espn_hist if has_espn_hist else None)
 
         home_profile = self._build_team_profile(
             home_ch, home_en, prof_h_key, h_espn, match.get("kickOffTime"),
@@ -2522,6 +2608,8 @@ class FootballPredictorEngine:
             implied_win_pct=round(final_a * 100.0, 1), implied_xg=round(exp_away_goals, 2),
             rating_state=prof_state, stakes=a_stakes,
         )
+        home_profile["tactical_style"] = h_tac["label"]
+        away_profile["tactical_style"] = a_tac["label"]
         h2h_list = list(reversed(prof_state.h2h.get(tuple(sorted([prof_h_key, prof_a_key])), [])[-5:])) if (prof_h_key and prof_a_key) else []
         if not h2h_list and espn_sum.get("h2h"):
             h2h_list = espn_sum["h2h"][:5]
@@ -2529,7 +2617,7 @@ class FootballPredictorEngine:
         # Option 2 (ROI-First Golden Band): prioritize 1.72 <= odds <= 2.85 with EV >= +3.5% and calibrated prob >= 50%
         roi_pool = [
             c for c in candidates
-            if c["market"] in ("HAD", "HDC", "HIL")
+            if c["market"] in ("HAD", "HDC", "HIL", "FHL", "FCH")
             and 1.72 <= c["odds"] <= 2.85
             and c["ev"] >= 3.5
             and c["prob"] >= 50.0
@@ -2558,6 +2646,7 @@ class FootballPredictorEngine:
                 h_stakes=h_stakes, a_stakes=a_stakes,
                 home_profile=home_profile, away_profile=away_profile,
                 h2h_list=h2h_list, league_code=fd_lg_for_gate,
+                tactical_matchup=tactical_matchup,
             )
             scored_practical.append((_base_score(c) + af_eval["delta_total"], c, af_eval))
 
@@ -2758,12 +2847,22 @@ class FootballPredictorEngine:
                 "expected_away_goals": round(exp_away_goals, 2),
                 "expected_total_goals": round(exp_home_goals + exp_away_goals, 2),
                 "expected_corners": round(exp_corners, 1),
+                "expected_ht_goals": exp_ht_goals,
+                "expected_ht_corners": round(exp_ht_corners, 1),
+            },
+            "tactical_matchup": {
+                "home_style": h_tac["label"],
+                "away_style": a_tac["label"],
+                "pattern": tactical_matchup["pattern"],
+                "summary": tactical_matchup["summary"],
             },
             "markets": {
                 "HAD": {"best": _best_in_market(had_analysis), "options": had_analysis},
                 "HDC": {"best": _best_in_market(hdc_analysis), "options": hdc_analysis},
                 "HIL": {"best": _best_in_market(hil_analysis), "options": hil_analysis},
+                "FHL": {"best": _best_in_market(fhl_analysis), "options": fhl_analysis},
                 "CHL": {"best": _best_in_market(chl_analysis), "options": chl_analysis},
+                "FCH": {"best": _best_in_market(fch_analysis), "options": fch_analysis},
                 "FHA": {"best": _best_in_market(fha_analysis), "options": fha_analysis},
                 "HFT": {"top_combos": top_hft, "value_combos": val_hft},
                 "CRS": {"top_scores": top_scores, "value_scores": value_scores},
@@ -2932,7 +3031,7 @@ class FootballPredictorEngine:
         odds_v = float(best_pick.get("odds") or 0.0)
         ev = float(best_pick.get("ev") or -99.0)
         mk = best_pick.get("market") or ""
-        mk_allowed = mk in ("HAD", "HDC", "HIL")
+        mk_allowed = mk in ("HAD", "HDC", "HIL", "FHL", "FCH")
         lg_skill = (self.backtest_report.get("league_skill") or {}).get(league_code or "") or {}
         lg_tier = lg_skill.get("tier") or "B"
         tot_models = int(consensus.get("total") or 6)
@@ -3006,6 +3105,117 @@ class FootballPredictorEngine:
             return 1.5
         return 1.0
 
+    @staticmethod
+    def _classify_tactical_style(
+        team_key: Optional[str], rating_state: Any
+    ) -> Dict[str, Any]:
+        """Classify a team's objective tactical style from real TSR, shots, conversion, and corners."""
+        if not team_key or rating_state is None:
+            return {"code": "unknown", "label": "未分類", "tsr": None, "shots_for": None}
+        n_m = int(rating_state.matches_played.get(team_key, 0))
+        if n_m < 4:
+            return {"code": "unknown", "label": "樣本不足", "tsr": None, "shots_for": None}
+
+        sh_f = float(rating_state.shots_for.get(team_key, 12.0))
+        conv = float(rating_state.shot_conv.get(team_key, 0.28))
+        att = 0.5 * (float(rating_state.att_home.get(team_key, 1.3)) + float(rating_state.att_away.get(team_key, 1.1)))
+        dfn = 0.5 * (float(rating_state.def_home.get(team_key, 1.1)) + float(rating_state.def_away.get(team_key, 1.3)))
+        corn_f = 0.5 * (float(rating_state.corn_for_home.get(team_key, 4.8)) + float(rating_state.corn_for_away.get(team_key, 4.2)))
+
+        tsr_hist = list(rating_state.recent_tsr.get(team_key, [])) if hasattr(rating_state, "recent_tsr") else []
+        tsr_pct = (sum(tsr_hist) / len(tsr_hist) * 100.0) if tsr_hist else None
+
+        if (tsr_pct is not None and tsr_pct >= 54.0 and sh_f >= 12.5) or (sh_f >= 14.2 and corn_f >= 5.3):
+            return {"code": "dominant", "label": "主攻壓迫型", "tsr": tsr_pct, "shots_for": sh_f}
+        if (tsr_pct is not None and tsr_pct <= 47.5 and (conv >= 0.30 or att >= 1.25)) or (sh_f <= 11.4 and conv >= 0.32):
+            return {"code": "counter", "label": "高效防反型", "tsr": tsr_pct, "shots_for": sh_f}
+        if (tsr_pct is not None and tsr_pct <= 47.5 and (att + dfn) <= 2.35) or (sh_f <= 11.2 and (att + dfn) <= 2.40):
+            return {"code": "low_block", "label": "低位鐵桶型", "tsr": tsr_pct, "shots_for": sh_f}
+        if (att + dfn) >= 2.85 and sh_f >= 12.2:
+            return {"code": "open_tempo", "label": "對攻開放型", "tsr": tsr_pct, "shots_for": sh_f}
+        return {"code": "balanced", "label": "均衡陣地型", "tsr": tsr_pct, "shots_for": sh_f}
+
+    @staticmethod
+    def _evaluate_tactical_matchup(
+        h_tac: Dict[str, Any], a_tac: Dict[str, Any], home_ch: str, away_ch: str
+    ) -> Dict[str, Any]:
+        """Compute bounded tactical interaction effects (counter neutralization, siege corners, open tempo)."""
+        hc, ac = h_tac.get("code", "unknown"), a_tac.get("code", "unknown")
+        res = {
+            "home_code": hc, "away_code": ac,
+            "pattern": "neutral",
+            "summary": "雙方戰術節奏相若，未見明顯風格相剋",
+            "goal_mult_h": 1.0, "goal_mult_a": 1.0,
+            "o25_nudge": 0.0, "ht_goal_mult": 1.0,
+            "corn_mult": 1.0, "ht_corn_mult": 1.0,
+            "counter_side": None, "dominant_side": None,
+        }
+        if hc == "unknown" or ac == "unknown":
+            res["summary"] = "欠缺射門風格數據，按基本面評估"
+            return res
+
+        if (hc == "counter" and ac in ("low_block", "counter")) or (ac == "counter" and hc in ("low_block", "counter")):
+            c_side = "H" if hc == "counter" and ac != "counter" else ("A" if ac == "counter" and hc != "counter" else "BOTH")
+            who = home_ch if c_side == "H" else (away_ch if c_side == "A" else "雙方")
+            res.update({
+                "pattern": "counter_neutralized",
+                "summary": f"{who}擅長防反，但對手唔主攻無空位，防反威力受限、易變細波膠著",
+                "goal_mult_h": 0.91 if c_side in ("H", "BOTH") else 0.95,
+                "goal_mult_a": 0.91 if c_side in ("A", "BOTH") else 0.95,
+                "o25_nudge": -0.035,
+                "ht_goal_mult": 0.91,
+                "corn_mult": 0.96,
+                "ht_corn_mult": 0.96,
+                "counter_side": c_side,
+            })
+            return res
+
+        if (hc == "counter" and ac == "dominant") or (ac == "counter" and hc == "dominant"):
+            c_side = "H" if hc == "counter" else "A"
+            who = home_ch if c_side == "H" else away_ch
+            res.update({
+                "pattern": "counter_threat",
+                "summary": f"對手壓上留空位，有利{who}防守反擊偷雞及受讓",
+                "goal_mult_h": 1.07 if c_side == "H" else 0.98,
+                "goal_mult_a": 1.07 if c_side == "A" else 0.98,
+                "o25_nudge": 0.015,
+                "ht_goal_mult": 1.03,
+                "corn_mult": 1.04,
+                "ht_corn_mult": 1.04,
+                "counter_side": c_side,
+                "dominant_side": "A" if c_side == "H" else "H",
+            })
+            return res
+
+        if (hc == "dominant" and ac == "low_block") or (ac == "dominant" and hc == "low_block"):
+            d_side = "H" if hc == "dominant" else "A"
+            who = home_ch if d_side == "H" else away_ch
+            res.update({
+                "pattern": "siege_corners",
+                "summary": f"{who}圍攻低位鐵桶，角球節奏偏高但上半場易膠著",
+                "goal_mult_h": 0.96, "goal_mult_a": 0.94,
+                "o25_nudge": -0.02,
+                "ht_goal_mult": 0.93,
+                "corn_mult": 1.08,
+                "ht_corn_mult": 1.09,
+                "dominant_side": d_side,
+            })
+            return res
+
+        if (hc == "open_tempo" and ac in ("open_tempo", "dominant")) or (ac == "open_tempo" and hc in ("open_tempo", "dominant")):
+            res.update({
+                "pattern": "open_tempo",
+                "summary": "雙方踢法開放快節奏，入球與角球期望均偏高",
+                "goal_mult_h": 1.06, "goal_mult_a": 1.06,
+                "o25_nudge": 0.03,
+                "ht_goal_mult": 1.07,
+                "corn_mult": 1.05,
+                "ht_corn_mult": 1.06,
+            })
+            return res
+
+        return res
+
     def _evaluate_all_factors_for_pick(
         self,
         pick: Dict[str, Any],
@@ -3024,6 +3234,7 @@ class FootballPredictorEngine:
         away_profile: Dict[str, Any],
         h2h_list: List[Dict[str, Any]],
         league_code: Optional[str],
+        tactical_matchup: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Score a candidate pick across 8 real-data dimensions without distorting calibrated probabilities."""
         mk = pick.get("market") or ""
@@ -3190,6 +3401,47 @@ class FootballPredictorEngine:
             else:
                 f8_st, f8_d, f8_n = "neutral", 0.0, "Tier B 標準聯賽"
         factors.append({"key": "league", "label": "聯賽可預測性", "status": f8_st, "delta": f8_d, "note": f8_n})
+
+        # 9. Tactical Style Matchup (Counter-attack neutralization, siege corners, open tempo)
+        f9_st, f9_d, f9_n = "missing", 0.0, "無戰術風格數據"
+        if tactical_matchup and tactical_matchup.get("home_code") != "unknown" and tactical_matchup.get("away_code") != "unknown":
+            pat = tactical_matchup.get("pattern") or "neutral"
+            c_side = tactical_matchup.get("counter_side")
+            if pat == "counter_neutralized":
+                if mk in ("HIL", "FHL") and side == "L":
+                    f9_st, f9_d, f9_n = "positive", 4.0, "對手唔主攻防反失效，利好細波"
+                elif mk in ("HIL", "FHL") and side == "H":
+                    f9_st, f9_d, f9_n = "risk", -4.0, "防反遇保守對手易膠著，不利大波"
+                elif mk in ("HAD", "HDC") and side in ("H", "A") and (c_side == side or c_side == "BOTH"):
+                    f9_st, f9_d, f9_n = "risk", -4.0, "對手唔主攻，防反武器失效"
+                else:
+                    f9_st, f9_d, f9_n = "neutral", 0.0, tactical_matchup["summary"]
+            elif pat == "counter_threat":
+                if mk in ("HAD", "HDC") and side == c_side:
+                    f9_st, f9_d, f9_n = "positive", 3.0, "對家壓上留空位，利好防反偷雞"
+                elif mk in ("HAD", "HDC") and side != c_side and side in ("H", "A"):
+                    f9_st, f9_d, f9_n = "risk", -2.5, "壓上易被對手防反打穿"
+                else:
+                    f9_st, f9_d, f9_n = "neutral", 0.0, tactical_matchup["summary"]
+            elif pat == "siege_corners":
+                if mk in ("CHL", "FCH") and side == "H":
+                    f9_st, f9_d, f9_n = "positive", 4.0, "主攻圍攻鐵桶，利好角球大"
+                elif mk == "FHL" and side == "L":
+                    f9_st, f9_d, f9_n = "positive", 3.0, "鐵桶上半場難破，利好半場細"
+                elif mk in ("CHL", "FCH") and side == "L":
+                    f9_st, f9_d, f9_n = "risk", -4.0, "圍攻格局不利角球細"
+                else:
+                    f9_st, f9_d, f9_n = "neutral", 0.0, tactical_matchup["summary"]
+            elif pat == "open_tempo":
+                if mk in ("HIL", "FHL", "CHL", "FCH") and side == "H":
+                    f9_st, f9_d, f9_n = "positive", 3.0, "雙方對攻開放，利好大波/角球大"
+                elif mk in ("HIL", "FHL") and side == "L":
+                    f9_st, f9_d, f9_n = "risk", -3.5, "對攻快節奏不利細波"
+                else:
+                    f9_st, f9_d, f9_n = "neutral", 0.0, tactical_matchup["summary"]
+            else:
+                f9_st, f9_d, f9_n = "neutral", 0.0, "雙方踢法未見明顯相剋"
+        factors.append({"key": "tactical", "label": "戰術風格相剋", "status": f9_st, "delta": f9_d, "note": f9_n})
 
         delta_total = round(sum(float(f["delta"]) for f in factors), 1)
         pos_cnt = sum(1 for f in factors if f["status"] == "positive")
