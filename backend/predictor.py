@@ -2188,18 +2188,41 @@ class FootballPredictorEngine:
             return market in ("HAD", "HDC", "HIL")
         return bool(bt_mk.get("allow_in_top_picks", False))
 
+    @staticmethod
+    def _safe_pav(cal: IsotonicCalibratorNP, q: float) -> float:
+        """Evaluate PAV isotonic calibrator without flat upper-knot tail clamping."""
+        x_hi = float(cal.x_knots[-1])
+        if q > x_hi:
+            offset = float(np.clip(float(cal.y_vals[-1]) - x_hi, -0.04, 0.04))
+            return float(np.clip(q + offset, 0.02, 0.98))
+        return float(np.clip(cal.predict_one(q), 0.02, 0.98))
+
     def _calibrate_prob(self, market: str, prob_01: float) -> float:
         p = float(np.clip(prob_01, 0.02, 0.98))
         cal = self.calibrators.get(market)
         if cal and len(cal.x_knots) >= 2:
             if market in ("HDC", "HIL", "CHL", "FHL"):
                 if p < 0.5:
-                    return float(np.clip(1.0 - cal.predict_one(1.0 - p), 0.02, 0.98))
-                return float(np.clip(cal.predict_one(p), 0.02, 0.98))
+                    return float(np.clip(1.0 - self._safe_pav(cal, 1.0 - p), 0.02, 0.98))
+                return self._safe_pav(cal, p)
             # 3-way HAD: PAV was fitted only on top-class >= x_knots[0]; keep temp-calibrated p below knot
             if p >= float(cal.x_knots[0]):
-                return float(np.clip(cal.predict_one(p), 0.02, 0.98))
+                return self._safe_pav(cal, p)
         return p
+
+    @staticmethod
+    def _shrink_disagreement(
+        cal_p: float, mkt_fair_p: Optional[float], sharp_confirmed: bool = False
+    ) -> float:
+        """Bayesian Hubris Guard: shrink unconfirmed model-vs-market gaps beyond +/-5.5% by 50%."""
+        if mkt_fair_p is None or sharp_confirmed:
+            return float(np.clip(cal_p, 0.02, 0.98))
+        diff = cal_p - mkt_fair_p
+        if abs(diff) > 0.055:
+            sign = 1.0 if diff > 0.0 else -1.0
+            shrunk = mkt_fair_p + sign * (0.055 + 0.50 * (abs(diff) - 0.055))
+            return float(np.clip(shrunk, 0.02, 0.98))
+        return float(np.clip(cal_p, 0.02, 0.98))
 
     # -----------------------------------------------------------------------
     # Analyze a Single Live Match (All 7 Markets + Calibrated ML v6 + Mode C)
@@ -2452,23 +2475,24 @@ class FootballPredictorEngine:
             blend_la = 0.55 * stat_la + 0.45 * mkt_la
         elif data_level == "espn_history":
             elo_diff_e = (self.espn_state.elo[h_espn_hist] - self.espn_state.elo[a_espn_hist]) / 400.0
-            nudge_e = float(np.clip(elo_diff_e * 0.05, -0.05, 0.05))
-            final_h = 0.48 * sp_h + 0.52 * mp_h + nudge_e
-            final_d = 0.48 * sp_d + 0.52 * mp_d
-            final_a = 0.48 * sp_a + 0.52 * mp_a - nudge_e
+            nudge_e = float(np.clip(elo_diff_e * 0.03, -0.025, 0.025))
+            final_h = 0.24 * sp_h + 0.76 * mp_h + nudge_e
+            final_d = 0.24 * sp_d + 0.76 * mp_d
+            final_a = 0.24 * sp_a + 0.76 * mp_a - nudge_e
             mkt_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
-            final_o25 = 0.48 * sp_o25 + 0.52 * mkt_o25
-            blend_lh = 0.48 * stat_lh + 0.52 * mkt_lh
-            blend_la = 0.48 * stat_la + 0.52 * mkt_la
+            final_o25 = 0.24 * sp_o25 + 0.76 * mkt_o25
+            blend_lh = 0.24 * stat_lh + 0.76 * mkt_lh
+            blend_la = 0.24 * stat_la + 0.76 * mkt_la
         elif data_level == "espn_stats":
             ppg_diff = (h_espn["ppg"] - a_espn["ppg"]) if has_espn else 0.0
-            final_h = 0.45 * sp_h + 0.55 * mp_h + np.clip(ppg_diff * 0.025, -0.04, 0.04)
-            final_d = 0.45 * sp_d + 0.55 * mp_d
-            final_a = 0.45 * sp_a + 0.55 * mp_a - np.clip(ppg_diff * 0.025, -0.04, 0.04)
+            nudge_s = float(np.clip(ppg_diff * 0.015, -0.020, 0.020))
+            final_h = 0.18 * sp_h + 0.82 * mp_h + nudge_s
+            final_d = 0.18 * sp_d + 0.82 * mp_d
+            final_a = 0.18 * sp_a + 0.82 * mp_a - nudge_s
             mkt_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
-            final_o25 = 0.45 * sp_o25 + 0.55 * mkt_o25
-            blend_lh = 0.45 * stat_lh + 0.55 * mkt_lh
-            blend_la = 0.45 * stat_la + 0.55 * mkt_la
+            final_o25 = 0.18 * sp_o25 + 0.82 * mkt_o25
+            blend_lh = 0.18 * stat_lh + 0.82 * mkt_lh
+            blend_la = 0.18 * stat_la + 0.82 * mkt_la
         else:
             final_h, final_d, final_a = mp_h, mp_d, mp_a
             final_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
@@ -2647,6 +2671,35 @@ class FootballPredictorEngine:
             scale_ht = blended_tot / cur_tot
             exp_ht_h = float(np.clip(exp_ht_h * scale_ht, 0.18, 2.2))
             exp_ht_a = float(np.clip(exp_ht_a * scale_ht, 0.15, 2.0))
+
+        # Anchor HT goal mean to live HKJC FHL main line (prevents inplay / extreme-line hallucinations)
+        fhl_lines_live = odds.get("FHL") or []
+        if fhl_lines_live:
+            main_fhl = next((x for x in fhl_lines_live if x.get("main")), fhl_lines_live[0])
+            fh_o, fl_o = float(main_fhl.get("H") or 0.0), float(main_fhl.get("L") or 0.0)
+            fhl_vals = parse_line_condition(main_fhl.get("condition") or "")
+            if fh_o > 1.0 and fl_o > 1.0 and fhl_vals:
+                p_fhl_over_mkt = float(np.clip(devig_odds([fh_o, fl_o])[0], 0.04, 0.96))
+                ks_ht = np.arange(2 * MAX_HALF_GOALS + 1)
+
+                def _fhl_mkt_obj(lam: float) -> float:
+                    pmf_l = poisson.pmf(ks_ht, lam)
+                    s_p = float(np.sum(pmf_l))
+                    if s_p > 0:
+                        pmf_l = pmf_l / s_p
+                    p_ov = 0.0
+                    for lv in fhl_vals:
+                        p_ov += (float(np.sum(pmf_l[ks_ht > lv])) + 0.5 * float(np.sum(pmf_l[ks_ht == lv]))) / len(fhl_vals)
+                    return (p_ov - p_fhl_over_mkt) ** 2
+
+                lam_mkt_ht = float(minimize_scalar(_fhl_mkt_obj, bounds=(0.12, 3.2), method="bounded").x)
+                cur_tot_ht = max(exp_ht_h + exp_ht_a, 0.25)
+                w_ml_ht = 0.42 if (data_level == "full_ml" and not match.get("inplay")) else 0.20
+                anch_tot_ht = w_ml_ht * cur_tot_ht + (1.0 - w_ml_ht) * lam_mkt_ht
+                sc_ht_m = anch_tot_ht / cur_tot_ht
+                exp_ht_h = float(np.clip(exp_ht_h * sc_ht_m, 0.08, 2.2))
+                exp_ht_a = float(np.clip(exp_ht_a * sc_ht_m, 0.06, 2.0))
+
         ht_mat_fhl = dixon_coles_matrix(exp_ht_h, exp_ht_a, rho=-0.05, max_g=MAX_HALF_GOALS)
         ht_goal_pmf = np.zeros(2 * MAX_HALF_GOALS + 1, dtype=float)
         for gi in range(MAX_HALF_GOALS + 1):
@@ -2681,12 +2734,16 @@ class FootballPredictorEngine:
 
         had_analysis = []
         if had:
-            raw_had = [("H", f"主勝 ({home_ch})", final_h), ("D", "和局", final_d), ("A", f"客勝 ({away_ch})", final_a)]
-            for code, label, prob in raw_had:
+            raw_had = [("H", f"主勝 ({home_ch})", final_h, mp_h), ("D", "和局", final_d, mp_d), ("A", f"客勝 ({away_ch})", final_a, mp_a)]
+            for code, label, prob, mkt_fp in raw_had:
                 od = had.get(code)
                 if not od:
                     continue
-                cal_p = self._calibrate_prob("HAD", prob)
+                sh_ok = bool(
+                    (intl_comparison and float(intl_comparison.get(f"intl_ev_{code}") or -99.0) >= 1.0)
+                    or (odds_movement and odds_movement.get("sharp_lead_steam") and odds_movement.get("sharp_lead_side") == code)
+                )
+                cal_p = self._shrink_disagreement(self._calibrate_prob("HAD", prob), mkt_fp, sharp_confirmed=sh_ok)
                 ev = (cal_p * od - 1.0) * 100.0
                 item = {
                     "market": "HAD", "market_ch": "主客和", "code": code, "main": True,
@@ -2704,12 +2761,12 @@ class FootballPredictorEngine:
             ah_vals_ln = parse_line_condition(cond)
             ah_avg_ln = (sum(ah_vals_ln) / len(ah_vals_ln)) if ah_vals_ln else None
             hdc_ml_h_prob = None
+            hdc_mkt_pair = devig_odds([float(ln["H"]), float(ln["A"])]) if (ln.get("H") and ln.get("A") and float(ln["H"]) > 1.0 and float(ln["A"]) > 1.0) else None
             if (
                 feats_full_live is not None and self.hdc_res is not None and self.hdc_gbdt is not None
-                and ah_avg_ln is not None and ln.get("H") and ln.get("A")
-                and float(ln["H"]) > 1.0 and float(ln["A"]) > 1.0
+                and ah_avg_ln is not None and hdc_mkt_pair is not None
             ):
-                ph_mkt = float(np.clip(devig_odds([float(ln["H"]), float(ln["A"])])[0], 0.05, 0.95))
+                ph_mkt = float(np.clip(hdc_mkt_pair[0], 0.05, 0.95))
                 xh_live = np.hstack([feats_full_live, np.array([[ah_avg_ln, ph_mkt]], dtype=float)])
                 zh_live = np.array([[math.log(1.0 - ph_mkt), math.log(ph_mkt)]], dtype=float)
                 p_hl = 0.62 * self.hdc_res.predict_proba(xh_live, zh_live) + 0.38 * self.hdc_gbdt.predict_proba(xh_live)
@@ -2722,7 +2779,12 @@ class FootballPredictorEngine:
                 if hdc_ml_h_prob is not None:
                     ml_side_p = hdc_ml_h_prob if side == "H" else (1.0 - hdc_ml_h_prob)
                     raw_eff = 0.55 * ml_side_p + 0.45 * raw_eff
-                cal_eff = self._calibrate_prob("HDC", raw_eff)
+                mkt_fp = (hdc_mkt_pair[0] if side == "H" else hdc_mkt_pair[1]) if hdc_mkt_pair else None
+                sh_ok = bool(
+                    (intl_comparison and float(intl_comparison.get(f"hkjc_edge_{side}") or -99.0) >= 1.5)
+                    or (odds_movement and odds_movement.get("sharp_lead_steam") and odds_movement.get("sharp_lead_side") == side)
+                )
+                cal_eff = self._shrink_disagreement(self._calibrate_prob("HDC", raw_eff), mkt_fp, sharp_confirmed=sh_ok)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 disp_cond = cond if side == "H" else _invert_handicap_str(cond)
@@ -2740,11 +2802,13 @@ class FootballPredictorEngine:
         hil_analysis = []
         for ln in (odds.get("HIL") or [])[:4]:
             cond = ln["condition"]
+            hil_mkt_pair = devig_odds([float(ln["H"]), float(ln["L"])]) if (ln.get("H") and ln.get("L") and float(ln["H"]) > 1.0 and float(ln["L"]) > 1.0) else None
             for side, side_ch in [("H", "大"), ("L", "細")]:
                 od = ln[side]
                 res = evaluate_hilo_dist(goal_tot_pmf, cond, side, od)
                 raw_eff = res["eff_win_prob"] / 100.0
-                cal_eff = self._calibrate_prob("HIL", raw_eff)
+                mkt_fp = (hil_mkt_pair[0] if side == "H" else hil_mkt_pair[1]) if hil_mkt_pair else None
+                cal_eff = self._shrink_disagreement(self._calibrate_prob("HIL", raw_eff), mkt_fp)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 item = {
@@ -2761,11 +2825,13 @@ class FootballPredictorEngine:
         chl_analysis = []
         for ln in chl_lines[:4]:
             cond = ln["condition"]
+            chl_mkt_pair = devig_odds([float(ln["H"]), float(ln["L"])]) if (ln.get("H") and ln.get("L") and float(ln["H"]) > 1.0 and float(ln["L"]) > 1.0) else None
             for side, side_ch in [("H", "大"), ("L", "細")]:
                 od = ln[side]
                 res = evaluate_hilo_dist(corn_pmf, cond, side, od)
                 raw_eff = res["eff_win_prob"] / 100.0
-                cal_eff = self._calibrate_prob("CHL", raw_eff)
+                mkt_fp = (chl_mkt_pair[0] if side == "H" else chl_mkt_pair[1]) if chl_mkt_pair else None
+                cal_eff = self._shrink_disagreement(self._calibrate_prob("CHL", raw_eff), mkt_fp)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 item = {
@@ -2795,11 +2861,14 @@ class FootballPredictorEngine:
         fhl_analysis = []
         for ln in (odds.get("FHL") or [])[:4]:
             cond = ln["condition"]
+            fhl_mkt_pair = devig_odds([float(ln["H"]), float(ln["L"])]) if (ln.get("H") and ln.get("L") and float(ln["H"]) > 1.0 and float(ln["L"]) > 1.0) else None
             for side, side_ch in [("H", "大"), ("L", "細")]:
                 od = ln[side]
                 res = evaluate_hilo_dist(ht_goal_pmf, cond, side, od)
                 raw_eff = res["eff_win_prob"] / 100.0
-                cal_eff = self._calibrate_prob("FHL", raw_eff) if "FHL" in self.calibrators else self._calibrate_prob("HIL", raw_eff)
+                mkt_fp = (fhl_mkt_pair[0] if side == "H" else fhl_mkt_pair[1]) if fhl_mkt_pair else None
+                base_cal = self._calibrate_prob("FHL", raw_eff) if "FHL" in self.calibrators else self._calibrate_prob("HIL", raw_eff)
+                cal_eff = self._shrink_disagreement(base_cal, mkt_fp)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 item = {
@@ -2816,11 +2885,13 @@ class FootballPredictorEngine:
         fch_analysis = []
         for ln in fch_lines[:4]:
             cond = ln["condition"]
+            fch_mkt_pair = devig_odds([float(ln["H"]), float(ln["L"])]) if (ln.get("H") and ln.get("L") and float(ln["H"]) > 1.0 and float(ln["L"]) > 1.0) else None
             for side, side_ch in [("H", "大"), ("L", "細")]:
                 od = ln[side]
                 res = evaluate_hilo_dist(ht_corn_pmf, cond, side, od)
                 raw_eff = res["eff_win_prob"] / 100.0
-                cal_eff = self._calibrate_prob("CHL", raw_eff)
+                mkt_fp = (fch_mkt_pair[0] if side == "H" else fch_mkt_pair[1]) if fch_mkt_pair else None
+                cal_eff = self._shrink_disagreement(self._calibrate_prob("CHL", raw_eff), mkt_fp)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 item = {
@@ -2954,12 +3025,16 @@ class FootballPredictorEngine:
         steady_pool.sort(key=lambda c: (c["ev"] * 1.8 + c["prob"] * 0.6), reverse=True)
         steady_pick = steady_pool[0] if steady_pool else None
 
-        # Dedicated >= 65% calibrated High-Win-Rate Reference pick (main lines only, odds >= 1.35)
+        # Dedicated >= 65% calibrated High-Win-Rate Reference pick (includes low-vig HDC/FHL, blocks -9% EV traps)
         hw_pool = [
             c for c in candidates
-            if c["market"] in ("HAD", "HIL") and c.get("main") and c["prob"] >= 65.0 and c["odds"] >= 1.35
+            if c["market"] in ("HAD", "HDC", "HIL", "FHL")
+            and c.get("main")
+            and c["prob"] >= 65.0
+            and c["odds"] >= 1.35
+            and c["ev"] >= -4.5
         ]
-        hw_pool.sort(key=lambda c: (c["prob"] * 1.2 + max(c["ev"], -8.0) * 0.5), reverse=True)
+        hw_pool.sort(key=lambda c: (c["prob"] * 1.15 + max(c["ev"], -5.0) * 1.2), reverse=True)
         high_win_pick = hw_pool[0] if hw_pool else None
 
         safe_pool = [c for c in candidates if c["odds"] >= 1.25 and c["prob"] >= 58.0]
@@ -3074,6 +3149,7 @@ class FootballPredictorEngine:
             risk_count=int((best_af or {}).get("risk_count") or 0),
             league_tier=lg_tier_for_stake,
             drawdown_brake=drawdown_brake,
+            data_level=data_level,
         )
         if best_pick is not None:
             best_pick["suggested_units"] = suggested_units
@@ -3491,8 +3567,9 @@ class FootballPredictorEngine:
         risk_count: int = 0,
         league_tier: str = "B",
         drawdown_brake: bool = False,
+        data_level: str = "full_ml",
     ) -> float:
-        """Odds-scaled 1/5 Kelly continuous stake (0.3u - 2.0u; Tier C capped 0.8u; 0.5x drawdown brake)."""
+        """Odds-scaled 1/5 Kelly continuous stake (0.3u - 2.0u; non-full_ml capped 0.5u; Tier C capped 0.8u)."""
         if not best_pick or sniper_tier.get("tier") == "NO_BET":
             return 0.0
         p = float(best_pick.get("prob") or 0.0) / 100.0
@@ -3510,6 +3587,8 @@ class FootballPredictorEngine:
             raw_u *= 1.15
         if league_tier == "C":
             raw_u = min(raw_u, 0.8)
+        if data_level != "full_ml":
+            raw_u = min(raw_u, 0.5)
         if drawdown_brake:
             raw_u *= 0.50
         return round(float(np.clip(raw_u, 0.3, 2.0)), 1)

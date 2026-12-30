@@ -184,8 +184,8 @@ async def export_all() -> Dict[str, Any]:
                     })
                 if bp:
                     tier_bonus = 24.0 if st["tier"] == "S" else (-32.0 if st["tier"] == "NO_BET" else 0.0)
-                    cov_bonus = 8.0 if an["data_coverage"]["level"] == "full_ml" else (
-                        4.0 if an["data_coverage"]["level"] in ("espn_history", "espn_stats") else 0.0
+                    cov_bonus = 12.0 if an["data_coverage"]["level"] == "full_ml" else (
+                        1.0 if an["data_coverage"]["level"] in ("espn_history", "espn_stats") else 0.0
                     )
                     cons_bonus = 6.0 if an["consensus"]["stable"] else -12.0
                     steam_bonus = 4.0 if st.get("support_steam") else 0.0
