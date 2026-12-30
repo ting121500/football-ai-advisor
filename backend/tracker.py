@@ -387,6 +387,7 @@ class PredictionTracker:
                 "odds": float(bp["odds"]),
                 "closing_odds": float(bp["odds"]),
                 "clv_pct": 0.0,
+                "stake_units": float(bp.get("suggested_units") or 1.0),
                 "prob": float(bp.get("prob") or 0.0),
                 "ev": float(bp.get("ev") or 0.0),
                 "confidence_pct": int(p.get("confidence_pct") or 0),
@@ -551,6 +552,27 @@ class PredictionTracker:
                 rec["lead_hours"] = round(max(0.0, (float(rec["kickOffTs"]) - float(rec["recorded_at"])) / 3600.0), 1)
             recent_records.append(rec)
 
+        # Weighted (1/4 Kelly tiered stake) ROI vs flat ROI + Golden Odds Band (>= 1.70, EV >= 2.5%) live stats
+        w_staked = sum(float(e.get("stake_units") or 1.0) for e in settled)
+        w_profit = round(sum(float(e.get("profit") or 0.0) * float(e.get("stake_units") or 1.0) for e in settled), 2)
+        w_roi = round((w_profit / w_staked) * 100.0, 1) if w_staked > 0 else None
+
+        gold_settled = [
+            e for e in settled
+            if float(e.get("odds") or 0.0) >= 1.70 and float(e.get("ev") or 0.0) >= 2.5
+        ]
+        g_wins = sum(1 for e in gold_settled if e.get("outcome") in ("WIN", "HALF_WIN"))
+        g_decided = sum(1 for e in gold_settled if e.get("outcome") != "PUSH")
+        g_profit = round(sum(float(e.get("profit") or 0.0) for e in gold_settled), 2)
+        high_roi_band = {
+            "samples": len(gold_settled),
+            "wins": g_wins,
+            "losses": max(0, g_decided - g_wins),
+            "hit_rate": round((g_wins / g_decided) * 100.0, 1) if g_decided > 0 else None,
+            "profit": g_profit,
+            "roi_pct": round((g_profit / len(gold_settled)) * 100.0, 1) if gold_settled else None,
+        }
+
         return {
             "total_tracked": len(self.entries),
             "settled_count": len(settled),
@@ -563,6 +585,9 @@ class PredictionTracker:
             "s_tier_settled": len(s_settled),
             "total_profit": total_profit,
             "roi_pct": roi,
+            "weighted_profit": w_profit,
+            "weighted_roi_pct": w_roi,
+            "high_roi_band": high_roi_band,
             "avg_clv_pct": avg_clv,
             "positive_clv_rate": pos_clv_rate,
             "clv_samples": len(clv_vals),

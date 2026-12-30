@@ -151,10 +151,10 @@ async def export_all() -> Dict[str, Any]:
                     cons_bonus = 6.0 if an["consensus"]["stable"] else -12.0
                     steam_bonus = 4.0 if st.get("support_steam") else 0.0
                     af_delta = float((an.get("all_factor_verdict") or {}).get("delta_total") or 0.0)
-                    # v7 Win-Rate-First + All-Factor ranking
+                    # Option 2 ROI-First + All-Factor ranking
                     rank_score = (
-                        bp["prob"] * 1.20
-                        + max(min(bp["ev"], 6.0), -6.0) * 0.90
+                        max(min(bp["ev"], 14.0), -6.0) * 2.10
+                        + bp["prob"] * 0.55
                         + cov_bonus
                         + cons_bonus
                         + tier_bonus
@@ -174,6 +174,7 @@ async def export_all() -> Dict[str, Any]:
                         "data_badge": an["data_coverage"]["badge"],
                         "consensus": an["consensus"],
                         "sniper_tier": st,
+                        "suggested_units": an["summary"].get("suggested_units", 0.0),
                         "odds_movement": {
                             "has_steam": bool(om and om["has_steam"]),
                             "has_drift": bool(om and om["has_drift"]),

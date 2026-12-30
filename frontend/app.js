@@ -440,6 +440,7 @@ async function showTopPicks() {
             </div>
             <div class="u-row-8">
               ${state.picksTab === "high_win" ? `<span class="tag tag-accent">高勝率 >= 65%</span>` : tierTagHtml(p.sniper_tier)}
+              ${state.picksTab !== "high_win" && p.suggested_units > 0 ? `<span class="tag mono">注碼 ${Number(p.suggested_units).toFixed(1)}u</span>` : ""}
               ${p.all_factor && p.all_factor.score !== null && p.all_factor.score !== undefined ? `<span class="tag tag-seal mono">綜合 ${p.all_factor.score}</span>` : ""}
               ${p.sniper_tier?.news_risk ? `<span class="quiet-flag is-danger"><span class="status-dot is-danger" aria-hidden="true"></span>新聞警號</span>` : ""}
               ${p.odds_movement?.has_steam ? `<span class="quiet-flag is-amber">急跌水</span>` : ""}
@@ -476,8 +477,8 @@ async function showTopPicks() {
             "gotoMatchesBtn"
           )
         : renderStateBox(
-            "今日暫無達標精選（寧缺勿濫）",
-            `已掃描 ${upcomingCount} 場未開波賽事，但未有場次同時通過校準勝率（>= 56%）與正值搏率門檻。你可以切換睇「高勝率參考 (>= 65%)」或保留本金。`,
+            "今日暫無達標高回報場次（寧缺勿濫）",
+            `已掃描 ${upcomingCount} 場未開波賽事，但未有場次同時通過高回報黃金帶門檻（賠率 1.72 至 2.85、EV >= +3.5% 且校準勝率 >= 50%）。你可以切換睇「高勝率 >= 65%」或保留本金。`,
             freshHighWin.length ? `睇高勝率參考 (${freshHighWin.length} 場)` : "查看全部球賽",
             freshHighWin.length ? "switchHighWinBtn" : "gotoMatchesBtn"
           );
@@ -488,7 +489,7 @@ async function showTopPicks() {
           <h2>今日精選高信心重心（<span class="num">${upcomingCount}</span> 場未開波）</h2>
         </div>
         <div class="u-row-4" role="tablist" aria-label="精選模式切換">
-          <button class="nav-tab ${state.picksTab === "mode_c" ? "is-active" : ""}" id="tabModeC" type="button" role="tab" aria-selected="${state.picksTab === "mode_c"}">正值搏精選 (${freshPicks.length})</button>
+          <button class="nav-tab ${state.picksTab === "mode_c" ? "is-active" : ""}" id="tabModeC" type="button" role="tab" aria-selected="${state.picksTab === "mode_c"}">高回報精選 (${freshPicks.length})</button>
           <button class="nav-tab ${state.picksTab === "high_win" ? "is-active" : ""}" id="tabHighWin" type="button" role="tab" aria-selected="${state.picksTab === "high_win"}">高勝率 >= 65% (${freshHighWin.length})</button>
         </div>
       </div>
@@ -1041,6 +1042,16 @@ async function showTracker() {
           <span>平均收市盤對比 (CLV)：<strong class="mono ${clvCls}">${clvStr}</strong></span>
           <span>跑贏收市盤比例：<strong class="mono">${posClvStr}</strong></span>
           <span>勝 / 走 / 負：<strong class="mono">${tr.wins} / ${tr.pushes} / ${tr.losses}</strong></span>
+          ${
+            tr.weighted_roi_pct !== null && tr.weighted_roi_pct !== undefined
+              ? `<span>分級注碼 ROI：<strong class="mono ${tr.weighted_roi_pct >= 0 ? "ev-pos" : "ev-neg"}">${tr.weighted_roi_pct > 0 ? "+" : ""}${tr.weighted_roi_pct}%</strong></span>`
+              : ""
+          }
+          ${
+            tr.high_roi_band && tr.high_roi_band.samples > 0
+              ? `<span>黃金賠率帶 (>= 1.70)：<strong class="mono ${tr.high_roi_band.roi_pct >= 0 ? "ev-pos" : "ev-neg"}">${tr.high_roi_band.hit_rate}% 命中 · ${tr.high_roi_band.roi_pct > 0 ? "+" : ""}${tr.high_roi_band.roi_pct}% ROI (${tr.high_roi_band.samples}場)</strong></span>`
+              : ""
+          }
         </div>
         ${buildEquitySvg()}
         <div class="u-mt-16 u-meta-muted">近 10 場結算走勢（左舊右新）</div>
@@ -1495,6 +1506,7 @@ function renderMatchAnalysis(d) {
           <div class="verdict-tags">
             <span class="mono">${esc(s.confidence_label)} · 信心 ${s.confidence_pct}%</span>
             ${bp ? `<span class="mono">校準勝率 <strong>${fmtPct(bp.prob)}</strong> · EV ${fmtEv(bp.ev)}</span>` : ""}
+            ${s.suggested_units > 0 && st.tier !== "NO_BET" ? `<span class="tag tag-seal mono">1/4 Kelly 建議 ${Number(s.suggested_units).toFixed(1)} 單位</span>` : ""}
           </div>
         </div>
         ${

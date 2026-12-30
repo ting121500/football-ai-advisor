@@ -2426,7 +2426,7 @@ class FootballPredictorEngine:
                     "fair_odds": round(1.0 / max(cal_eff, 0.01), 2), "ev": round(cal_ev, 1),
                 }
                 hdc_analysis.append(item)
-                if allow_hdc and (ln.get("main") or abs(cal_ev) < 25):
+                if ln.get("main") or abs(cal_ev) < 25:
                     candidates.append(item)
 
         hil_analysis = []
@@ -2526,18 +2526,27 @@ class FootballPredictorEngine:
         if not h2h_list and espn_sum.get("h2h"):
             h2h_list = espn_sum["h2h"][:5]
 
-        practical = [c for c in candidates if 1.30 <= c["odds"] <= 4.20 and c["prob"] >= 45.0]
+        # Option 2 (ROI-First Golden Band): prioritize 1.72 <= odds <= 2.85 with EV >= +3.5% and calibrated prob >= 50%
+        roi_pool = [
+            c for c in candidates
+            if c["market"] in ("HAD", "HDC", "HIL")
+            and 1.72 <= c["odds"] <= 2.85
+            and c["ev"] >= 3.5
+            and c["prob"] >= 50.0
+        ]
+        practical = roi_pool if roi_pool else [c for c in candidates if 1.30 <= c["odds"] <= 4.20 and c["prob"] >= 45.0]
         if not practical:
             practical = [c for c in candidates if 1.25 <= c["odds"] <= 4.80 and c["prob"] >= 35.0] or candidates
 
-        # v7 Win-Rate-First Base Score + Option A All-Factor Decision Engine (8 dimensions)
-        ev_cap_hi = 6.0 if data_level == "full_ml" else 3.0
+        # ROI-First Base Score + Option A All-Factor Decision Engine (8 dimensions)
+        ev_cap_hi = 14.0 if data_level == "full_ml" else 8.0
 
         def _base_score(c: Dict[str, Any]) -> float:
             is_main = (c["market"] in ("HAD", "FHA")) or bool(c.get("main"))
-            main_bonus = 4.0 if is_main else -2.0
+            main_bonus = 3.0 if is_main else -2.0
             ev_clamped = float(np.clip(c["ev"], -6.0, ev_cap_hi))
-            return (c["prob"] * 1.15) + (ev_clamped * 0.85) + main_bonus
+            band_bonus = 5.0 if (1.72 <= c["odds"] <= 2.85 and c["ev"] >= 3.5) else -6.0
+            return (ev_clamped * 2.10) + (c["prob"] * 0.45) + main_bonus + band_bonus
 
         raw_best = max(practical, key=_base_score) if practical else None
         scored_practical: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
@@ -2631,6 +2640,13 @@ class FootballPredictorEngine:
             best_pick=best_pick, best_af=best_af, sniper_tier=sniper_tier,
             switched_from=switched_from,
         )
+        suggested_units = self._compute_kelly_stake(
+            best_pick=best_pick,
+            sniper_tier=sniper_tier,
+            risk_count=int((best_af or {}).get("risk_count") or 0),
+        )
+        if best_pick is not None:
+            best_pick["suggested_units"] = suggested_units
 
         reasons = self._generate_cantonese_reasons(
             home_ch, away_ch, best_pick, final_h, final_d, final_a,
@@ -2724,6 +2740,7 @@ class FootballPredictorEngine:
             "summary": {
                 "best_pick": best_pick, "high_win_pick": high_win_pick,
                 "safe_pick": safe_pick, "value_pick": value_pick,
+                "suggested_units": suggested_units,
                 "confidence_pct": confidence["pct"], "confidence_stars": confidence["stars"],
                 "confidence_label": confidence["label"], "reasons": reasons,
             },
@@ -2915,52 +2932,79 @@ class FootballPredictorEngine:
         odds_v = float(best_pick.get("odds") or 0.0)
         ev = float(best_pick.get("ev") or -99.0)
         mk = best_pick.get("market") or ""
-        bt_mk = (self.backtest_report.get("markets") or {}).get(mk) or {}
-        s_min_prob = float(bt_mk.get("s_tier_min_prob") or 66.0)
-        mk_allowed = self._market_allowed_for_picks(mk)
+        mk_allowed = mk in ("HAD", "HDC", "HIL")
         lg_skill = (self.backtest_report.get("league_skill") or {}).get(league_code or "") or {}
         lg_tier = lg_skill.get("tier") or "B"
         tot_models = int(consensus.get("total") or 6)
 
+        # Option 2 High-ROI Golden Band: strictly require odds >= 1.72, EV >= +3.5%, calibrated prob >= 50%
         is_s_tier = (
             mk_allowed
             and not news_risk
             and lg_tier != "C"
             and data_level == "full_ml"
             and consensus.get("agreement", 0) >= tot_models
-            and float(consensus.get("spread_pct", 99.0)) <= 8.0
+            and float(consensus.get("spread_pct", 99.0)) <= 8.5
+            and 1.72 <= odds_v <= 2.85
             and (
-                (prob >= s_min_prob and odds_v >= 1.38 and ev >= -3.0)
-                or (prob >= max(62.0, s_min_prob - 3.0) and ev >= 3.0 and support_steam)
+                (prob >= 58.0 and ev >= 5.0)
+                or (prob >= 55.0 and ev >= 6.0 and support_steam)
             )
         )
         if is_s_tier:
             steam_txt = "並獲得臨場急跌水資金印證" if support_steam else "模型分歧度極低"
             return {
-                "tier": "S", "label": "S 級・狙擊極穩", "short_label": "S 級狙擊",
-                "reason": f"{tot_models}/{tot_models} 模型完全一致（誤差 {consensus.get('spread_pct')}%），校準後勝率達 {prob:.1f}% 且{steam_txt}，通過聯賽與玩法雙重回測門檻。",
+                "tier": "S", "label": "S 級・高回報狙擊", "short_label": "S 級狙擊",
+                "reason": f"{tot_models}/{tot_models} 模型一致（誤差 {consensus.get('spread_pct')}%），賠率 {odds_v:.2f} 具 +{ev:.1f}% 正值搏率且{steam_txt}，通過高回報黃金帶門檻。",
                 "support_steam": support_steam, "adverse_drift": False, "news_risk": False,
             }
 
-        # Strict Mode C (寧缺勿濫): require real stats/history, backtest-approved market, >= 56% calibrated prob & EV >= 0
         if (
             not mk_allowed
             or data_level == "market_model"
-            or prob < 56.0
-            or ev < 0.0
+            or odds_v < 1.72
+            or odds_v > 2.85
+            or ev < 3.5
+            or prob < 50.0
         ):
             return {
                 "tier": "NO_BET", "label": "建議觀望 / 跳過", "short_label": "建議跳過",
-                "reason": "未達嚴格校準勝率（>= 56%）或正值搏率（EV >= 0%）門檻，或者缺乏歷史數據支撐，寧缺勿濫。",
+                "reason": "未達高回報門檻（需賠率 1.72–2.85、EV >= +3.5% 且校準勝率 >= 50%），避開低賠薄水陷阱，寧缺勿濫。",
                 "support_steam": support_steam, "adverse_drift": False, "news_risk": news_risk,
             }
 
         return {
-            "tier": "A", "label": "A 級・精選重心", "short_label": "A 級重心",
-            "reason": "通過校準勝率與正值搏率門檻，模型共識穩定，可按平注紀律適量參考。"
+            "tier": "A", "label": "A 級・高值搏精選", "short_label": "A 級值搏",
+            "reason": f"達高回報黃金帶門檻（賠率 {odds_v:.2f} · EV +{ev:.1f}%），可按分級注碼紀律參考。"
             + ("（留意：有相關陣容新聞警號，已鎖定不可升上 S 級）" if news_risk else ""),
             "support_steam": support_steam, "adverse_drift": False, "news_risk": news_risk,
         }
+
+    @staticmethod
+    def _compute_kelly_stake(
+        best_pick: Optional[Dict[str, Any]],
+        sniper_tier: Dict[str, Any],
+        risk_count: int = 0,
+    ) -> float:
+        """Disciplined 1/4 Kelly tiered stake (1.0 / 1.5 / 2.0 units; hard cap 2.0u; 0.0 for NO_BET)."""
+        if not best_pick or sniper_tier.get("tier") == "NO_BET":
+            return 0.0
+        p = float(best_pick.get("prob") or 0.0) / 100.0
+        od = float(best_pick.get("odds") or 0.0)
+        ev = float(best_pick.get("ev") or 0.0)
+        if od <= 1.05 or p <= 0.0:
+            return 0.0
+        kelly_q = ((p * od - 1.0) / (od - 1.0)) * 0.25
+        if kelly_q <= 0.0:
+            return 0.0
+        if risk_count == 0 and (
+            (sniper_tier.get("tier") == "S" and kelly_q >= 0.020)
+            or (ev >= 8.5 and kelly_q >= 0.025)
+        ):
+            return 2.0
+        if risk_count <= 1 and (kelly_q >= 0.014 or ev >= 5.5):
+            return 1.5
+        return 1.0
 
     def _evaluate_all_factors_for_pick(
         self,
