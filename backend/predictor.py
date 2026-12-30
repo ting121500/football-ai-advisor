@@ -968,6 +968,7 @@ class TeamRatingState:
         self.shot_conv: Dict[str, float] = defaultdict(lambda: 0.30)  # goals per SOT
         self.cards_for: Dict[str, float] = defaultdict(lambda: 1.9)  # yellow + 2*red EMA
         self.referee_cards: Dict[str, float] = defaultdict(lambda: 3.8)
+        self.referee_stats: Dict[str, Dict[str, float]] = {}
 
         # Rolling league-level baselines (fixes multi-league calibration bias!)
         self.lg_hg: Dict[str, float] = defaultdict(lambda: 1.45)
@@ -1356,6 +1357,21 @@ class TeamRatingState:
             ref = match.get("referee")
             if ref:
                 self.referee_cards[ref] = 0.90 * self.referee_cards[ref] + 0.10 * (ch + ca)
+        ref_raw = (match.get("referee") or "").strip()
+        if ref_raw:
+            rk = " ".join(ref_raw.lower().replace(".", " ").split())
+            rs = self.referee_stats.get(rk)
+            if rs is None:
+                rs = {"name": ref_raw, "matches": 0.0, "goals": 0.0, "cards": 0.0, "reds": 0.0, "home_wins": 0.0}
+                self.referee_stats[rk] = rs
+            rs["matches"] += 1.0
+            rs["goals"] += float(hg + ag)
+            if hy is not None and ay is not None:
+                rs["cards"] += float(hy) + float(ay) + float(hr or 0) + float(ar or 0)
+            if hr is not None or ar is not None:
+                rs["reds"] += float((hr or 0) + (ar or 0))
+            if hg > ag:
+                rs["home_wins"] += 1.0
         red_luck_h = float((ar or 0) - (hr or 0)) if (hr is not None or ar is not None) else 0.0
 
         rec_h = {
@@ -2538,6 +2554,19 @@ class FootballPredictorEngine:
         blend_la = max(0.35, blend_la * tactical_matchup["goal_mult_a"])
         final_o25 = float(np.clip(final_o25 + tactical_matchup["o25_nudge"], 0.10, 0.90))
 
+        # Pre-Match Real-World Context Layer: Official Injuries/Key Scorer Absence + Referee + Weather
+        match_wx = self.hub.match_weather.get(str(match.get("id") or ""))
+        prematch_ctx = self._evaluate_prematch_context(espn_sum, match_wx, home_ch, away_ch)
+        blend_lh = max(0.30, blend_lh * prematch_ctx["goal_mult_h"])
+        blend_la = max(0.30, blend_la * prematch_ctx["goal_mult_a"])
+        final_o25 = float(np.clip(final_o25 + prematch_ctx["o25_nudge"], 0.10, 0.90))
+        if abs(prematch_ctx["prob_h_nudge"]) > 1e-4 or abs(prematch_ctx["draw_nudge"]) > 1e-4:
+            final_h = max(0.02, final_h + prematch_ctx["prob_h_nudge"])
+            final_a = max(0.02, final_a - prematch_ctx["prob_h_nudge"])
+            final_d = max(0.03, final_d + prematch_ctx["draw_nudge"])
+            s_ctx = max(final_h + final_d + final_a, 1e-6)
+            final_h, final_d, final_a = final_h / s_ctx, final_d / s_ctx, final_a / s_ctx
+
         base_mat = dixon_coles_matrix(blend_lh, blend_la)
         final_mat = calibrate_matrix_to_probs(base_mat, final_h, final_d, final_a, final_o25)
 
@@ -2968,6 +2997,21 @@ class FootballPredictorEngine:
                 fl = h_fl if h_sc <= a_sc else a_fl
                 news_risk_msg = f"新聞風險提示：{who}近期出現重要陣容新聞（{fl or '傷停警號'}），可能影響入球節奏，請先查閱新聞詳情。"
 
+        # Key Scorer Absence Guard: block S-tier when backed side's #1 scorer is injured or benched
+        if best_pick and prematch_ctx:
+            mk_bp = best_pick.get("market")
+            side_bp = best_pick.get("code") or best_pick.get("side") or ""
+            if mk_bp in ("HAD", "HDC"):
+                if side_bp == "H" and prematch_ctx.get("home_key_absent"):
+                    news_risk = True
+                    news_risk_msg = prematch_ctx.get("home_absence_note") or news_risk_msg
+                elif side_bp == "A" and prematch_ctx.get("away_key_absent"):
+                    news_risk = True
+                    news_risk_msg = prematch_ctx.get("away_absence_note") or news_risk_msg
+            elif mk_bp in ("HIL", "FHL") and side_bp == "H" and prematch_ctx.get("weather_heavy"):
+                news_risk = True
+                news_risk_msg = f"極端天氣警示：{prematch_ctx['weather']['label']}，不利大波節奏，已阻止升上 S 級。"
+
         # Compute exact HKJC market vig% and Sharp International Edge% for best_pick
         bp_vig_pct: Optional[float] = None
         bp_sharp_edge_pct: Optional[float] = None
@@ -3122,6 +3166,7 @@ class FootballPredictorEngine:
             "odds_movement": odds_movement,
             "intl_odds": intl_comparison,
             "lineups": espn_sum.get("lineups"),
+            "match_context": prematch_ctx,
             "news_intel": news_public,
             "summary": {
                 "best_pick": best_pick, "high_win_pick": high_win_pick,
@@ -3468,6 +3513,151 @@ class FootballPredictorEngine:
         if drawdown_brake:
             raw_u *= 0.50
         return round(float(np.clip(raw_u, 0.3, 2.0)), 1)
+
+    def _lookup_referee_profile(self, official_name: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Match ESPN official name (e.g. 'Michael Oliver') against 17,863-match historical referee database."""
+        if not official_name or not self.state or not self.state.referee_stats:
+            return None
+        parts = " ".join(official_name.lower().replace(".", " ").split()).split()
+        if not parts:
+            return None
+        rk_exact = " ".join(parts)
+        rs = self.state.referee_stats.get(rk_exact)
+        if rs is None and len(parts) >= 2:
+            # Match football-data format: "M Oliver" (first initial + surname)
+            fi, surname = parts[0][0], parts[-1]
+            rs = self.state.referee_stats.get(f"{fi} {surname}")
+            if rs is None:
+                for k, v in self.state.referee_stats.items():
+                    kp = k.split()
+                    if len(kp) >= 2 and kp[-1] == surname and kp[0][0] == fi:
+                        rs = v
+                        break
+        if not rs or rs.get("matches", 0.0) < 10.0:
+            return {"name": official_name, "matches": int(rs["matches"]) if rs else 0, "has_history": False}
+        m_cnt = rs["matches"]
+        avg_g = round(rs["goals"] / m_cnt, 2)
+        avg_c = round(rs["cards"] / m_cnt, 2)
+        red_r = round(rs["reds"] / m_cnt, 2)
+        hw_r = round((rs["home_wins"] / m_cnt) * 100.0, 1)
+        strict = bool(avg_c >= 4.5 or red_r >= 0.28)
+        return {
+            "name": official_name,
+            "matches": int(m_cnt),
+            "has_history": True,
+            "avg_goals": avg_g,
+            "avg_cards": avg_c,
+            "red_rate": red_r,
+            "home_win_rate": hw_r,
+            "strict": strict,
+            "style": "嚴厲多牌" if strict else ("寬鬆流暢" if avg_c <= 3.1 else "標準執法"),
+        }
+
+    def _evaluate_prematch_context(
+        self,
+        espn_sum: Dict[str, Any],
+        match_weather: Optional[Dict[str, Any]],
+        home_ch: str,
+        away_ch: str,
+    ) -> Dict[str, Any]:
+        """Quantify live pre-match signals: injuries & missing top scorer, referee profile, and kickoff weather."""
+        inj = espn_sum.get("injuries") or {}
+        leaders = espn_sum.get("leaders") or {}
+        lineups = espn_sum.get("lineups") or {}
+        h_inj = inj.get("home") or []
+        a_inj = inj.get("away") or []
+
+        def _check_side_absence(side_inj: List[Dict[str, str]], side_ldr: Dict[str, Any], side_xi: List[str], team_ch: str) -> Tuple[bool, float, str]:
+            top_sc = (side_ldr or {}).get("top_scorer") or ""
+            top_g = (side_ldr or {}).get("goals")
+            out_list = [x for x in side_inj if any(k in (x.get("status") or "").lower() for k in ("out", "suspend", "injur"))]
+            absent = False
+            reason = ""
+            if top_sc:
+                ts_low = top_sc.lower()
+                ts_last = ts_low.split()[-1]
+                # Check if top scorer is in official out/suspended list
+                if any(ts_last in (x.get("name") or "").lower() for x in out_list):
+                    absent = True
+                    g_txt = f"（今季 {top_g} 球）" if top_g else ""
+                    reason = f"{team_ch}頭號射手 {top_sc}{g_txt} 官方傷停缺陣"
+                # Or confirmed NOT in starting XI once lineups are published
+                elif len(side_xi) >= 9 and not any(ts_last in nm.lower() for nm in side_xi):
+                    absent = True
+                    g_txt = f"（今季 {top_g} 球）" if top_g else ""
+                    reason = f"{team_ch}頭號射手 {top_sc}{g_txt} 臨場未列正選"
+            mult = 1.0
+            if absent:
+                mult = 0.86 if len(out_list) >= 3 else 0.90
+            elif len(out_list) >= 4:
+                mult = 0.94
+                reason = f"{team_ch}官方傷停達 {len(out_list)} 人"
+            return absent, mult, reason
+
+        h_abs, h_mult, h_note = _check_side_absence(h_inj, leaders.get("home") or {}, lineups.get("home") or [], home_ch)
+        a_abs, a_mult, a_note = _check_side_absence(a_inj, leaders.get("away") or {}, lineups.get("away") or [], away_ch)
+
+        prob_h_nudge = 0.0
+        if h_abs and not a_abs:
+            prob_h_nudge = -0.025
+        elif a_abs and not h_abs:
+            prob_h_nudge = 0.025
+
+        o25_nudge = 0.0
+        draw_nudge = 0.0
+        weather_heavy = False
+        wx_clean = None
+        if match_weather:
+            wx_clean = {k: v for k, v in match_weather.items() if k != "_fetched_at"}
+            risk = wx_clean.get("risk") or "CLEAR"
+            if risk == "HEAVY_RAIN":
+                h_mult *= 0.91
+                a_mult *= 0.91
+                o25_nudge -= 0.04
+                draw_nudge += 0.015
+                weather_heavy = True
+            elif risk == "HIGH_WIND":
+                h_mult *= 0.93
+                a_mult *= 0.93
+                o25_nudge -= 0.03
+                draw_nudge += 0.01
+                weather_heavy = True
+            elif risk == "RAIN":
+                h_mult *= 0.96
+                a_mult *= 0.96
+                o25_nudge -= 0.015
+
+        ref_prof = self._lookup_referee_profile(espn_sum.get("official"))
+        if ref_prof and ref_prof.get("has_history"):
+            # Gentle goal adjustment if referee has notably high/low historical goal average vs 2.65 baseline
+            g_diff = float(ref_prof["avg_goals"]) - 2.65
+            if abs(g_diff) >= 0.30:
+                o25_nudge += float(np.clip(g_diff * 0.03, -0.02, 0.02))
+
+        notes = [n for n in (h_note, a_note) if n]
+        if weather_heavy and wx_clean:
+            notes.append(f"開波天氣警示：{wx_clean['label']}")
+        if ref_prof and ref_prof.get("strict"):
+            notes.append(f"主球證 {ref_prof['name']} 執法偏嚴（場均 {ref_prof['avg_cards']} 牌 · 紅牌率 {ref_prof['red_rate']}）")
+
+        return {
+            "injuries": {"home": h_inj[:6], "away": a_inj[:6]} if (h_inj or a_inj) else None,
+            "leaders": leaders if (leaders.get("home") or leaders.get("away")) else None,
+            "home_key_absent": h_abs,
+            "away_key_absent": a_abs,
+            "home_absence_note": h_note,
+            "away_absence_note": a_note,
+            "referee": ref_prof,
+            "weather": wx_clean,
+            "weather_heavy": weather_heavy,
+            "venue": espn_sum.get("venue"),
+            "goal_mult_h": round(h_mult, 3),
+            "goal_mult_a": round(a_mult, 3),
+            "o25_nudge": round(o25_nudge, 4),
+            "prob_h_nudge": round(prob_h_nudge, 4),
+            "draw_nudge": round(draw_nudge, 4),
+            "notes": notes,
+        }
 
     @staticmethod
     def _classify_tactical_style(

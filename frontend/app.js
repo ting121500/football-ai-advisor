@@ -460,6 +460,8 @@ async function showTopPicks() {
               ${p.sharp_edge_pct !== null && p.sharp_edge_pct !== undefined && Number(p.sharp_edge_pct) >= 1.0 ? `<span class="tag tag-seal mono">銳盤錯價 +${Number(p.sharp_edge_pct).toFixed(1)}%</span>` : ""}
               ${p.all_factor && p.all_factor.score !== null && p.all_factor.score !== undefined ? `<span class="tag tag-seal mono">綜合 ${p.all_factor.score}</span>` : ""}
               ${p.sniper_tier?.news_risk ? `<span class="quiet-flag is-danger"><span class="status-dot is-danger" aria-hidden="true"></span>新聞警號</span>` : ""}
+              ${p.key_absence_risk ? `<span class="quiet-flag is-danger">主力缺陣</span>` : ""}
+              ${p.weather_alert ? `<span class="quiet-flag is-amber">${esc(p.weather_alert)}</span>` : ""}
               ${p.odds_movement?.has_steam ? `<span class="quiet-flag is-amber">急跌水</span>` : ""}
               ${p.odds_movement?.has_drift ? `<span class="quiet-flag is-danger">升水異動</span>` : ""}
             </div>
@@ -1326,6 +1328,70 @@ function renderMatchAnalysis(d) {
     </section>`;
   };
 
+  const renderMatchContextCard = () => {
+    const ctx = d.match_context;
+    if (!ctx) return "";
+    const wx = ctx.weather;
+    const ref = ctx.referee;
+    const inj = ctx.injuries;
+    const ldr = ctx.leaders;
+    const notes = ctx.notes || [];
+    if (!wx && !ref && !inj && !ldr && !notes.length) return "";
+    const fmtInj = (arr) =>
+      arr && arr.length
+        ? arr.map((x) => `${esc(x.name)} (${esc(x.status)})`).join(" · ")
+        : "暫無官方傷停紀錄";
+    const fmtLdr = (o) =>
+      o && o.top_scorer ? `${esc(o.top_scorer)}${o.goals ? ` (${o.goals} 球)` : ""}` : "暫無資料";
+    const refText = ref
+      ? ref.has_history
+        ? `${esc(ref.name)} · ${esc(ref.style)}（歷史 ${ref.matches} 場：場均 ${ref.avg_goals} 球 · ${ref.avg_cards} 牌 · 紅牌率 ${ref.red_rate}）`
+        : `${esc(ref.name)}（歷史庫暫少於 10 場）`
+      : null;
+    const wxText = wx
+      ? `${esc(wx.city)} · ${esc(wx.label)}（${wx.temp_c !== null && wx.temp_c !== undefined ? `${wx.temp_c}°C` : "N/A"} · 降雨 ${wx.precip_mm}mm/h · 風速 ${wx.wind_kmh !== null && wx.wind_kmh !== undefined ? `${wx.wind_kmh}km/h` : "N/A"}）`
+      : null;
+    return `<section class="panel">
+      <div class="panel-head">
+        <h3 class="panel-title">賽前實戰情報（傷停 · 球證 · 天氣）</h3>
+        ${notes.length ? `<span class="tag tag-danger">${notes.length} 項影響修正</span>` : `<span class="panel-sub">已納入模型計算</span>`}
+      </div>
+      ${notes.length ? `<div class="u-mb-12">${notes.map((n) => `<p class="u-meta">· ${esc(n)}</p>`).join("")}</div>` : ""}
+      <div class="teams-grid">
+        ${
+          wxText
+            ? `<div class="team-col">
+                <h4>開波實時天氣</h4>
+                <p class="u-meta">${wxText}</p>
+              </div>`
+            : ""
+        }
+        ${
+          refText
+            ? `<div class="team-col">
+                <h4>主球證執法檔案</h4>
+                <p class="u-meta">${refText}</p>
+              </div>`
+            : ""
+        }
+        ${
+          inj || ldr
+            ? `<div class="team-col">
+                <h4>主隊傷停與射手 (${esc(m.homeTeam.name_ch)})</h4>
+                <p class="u-meta">頭號射手：${fmtLdr(ldr?.home)}</p>
+                <p class="u-meta">官方傷停：${fmtInj(inj?.home)}</p>
+              </div>
+              <div class="team-col">
+                <h4>客隊傷停與射手 (${esc(m.awayTeam.name_ch)})</h4>
+                <p class="u-meta">頭號射手：${fmtLdr(ldr?.away)}</p>
+                <p class="u-meta">官方傷停：${fmtInj(inj?.away)}</p>
+              </div>`
+            : ""
+        }
+      </div>
+    </section>`;
+  };
+
   const renderLineupsCard = () => {
     const lu = d.lineups;
     if (!lu || (!(lu.home || []).length && !(lu.away || []).length)) return "";
@@ -1642,6 +1708,7 @@ function renderMatchAnalysis(d) {
 
     ${renderOddsMoveCard()}
     ${renderIntlOddsCard()}
+    ${renderMatchContextCard()}
     ${renderLineupsCard()}
     ${renderNewsCard()}
     ${renderGlassBoxCard()}

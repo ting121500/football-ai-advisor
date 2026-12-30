@@ -728,6 +728,7 @@ class FootballDataHub:
         self.espn_womens_standings: Dict[str, Dict[str, Any]] = {}
         self.espn_team_forms: Dict[str, List[Dict[str, Any]]] = {}  # key: f"{espn_slug}:{team_id}"
         self.espn_match_summaries: Dict[str, Dict[str, Any]] = {}  # key: hkjc match_id
+        self.match_weather: Dict[str, Dict[str, Any]] = {}  # key: hkjc match_id
         self._initialized: bool = False
         self._lock = asyncio.Lock()
 
@@ -1588,7 +1589,7 @@ class FootballDataHub:
         Fetch live ESPN match summaries (Bet 365 / DraftKings odds, starting lineups when published,
         and season-series H2H) for active HKJC matches whose league is tracked on ESPN.
         """
-        cache_file = CACHE_DIR / "espn_summaries_v7.json"
+        cache_file = CACHE_DIR / "espn_summaries_v8.json"
         now = time.time()
         if cache_file.exists():
             try:
@@ -1764,6 +1765,155 @@ class FootballDataHub:
             pass
         return len(self.espn_match_summaries)
 
+    async def hydrate_weather_for_matches(
+        self, matches: List[Dict[str, Any]], max_age_hours: float = 2.0
+    ) -> int:
+        """Fetch free Open-Meteo kickoff rainfall/wind/temp for matches with ESPN venue city."""
+        geo_file = CACHE_DIR / "city_geo_cache.json"
+        wx_file = CACHE_DIR / "weather_cache_v1.json"
+        now = time.time()
+        geo_cache: Dict[str, Optional[Dict[str, float]]] = {}
+        if geo_file.exists():
+            try:
+                g = json.loads(geo_file.read_text(encoding="utf-8"))
+                if isinstance(g, dict):
+                    geo_cache = g
+            except Exception:
+                pass
+        if wx_file.exists():
+            try:
+                w = json.loads(wx_file.read_text(encoding="utf-8"))
+                if isinstance(w, dict):
+                    self.match_weather = {
+                        k: v for k, v in w.items()
+                        if isinstance(v, dict) and (now - float(v.get("_fetched_at", 0))) < max_age_hours * 3600
+                    }
+            except Exception:
+                pass
+
+        targets: List[Tuple[str, str, str, float]] = []
+        for m in matches:
+            mid = str(m.get("id") or "")
+            if not mid or mid in self.match_weather:
+                continue
+            es = self.espn_match_summaries.get(mid) or {}
+            ven = es.get("venue") or {}
+            city = (ven.get("city") or "").strip()
+            country = (ven.get("country") or "").strip()
+            ko_ts = m.get("kickOffTs") or parse_kickoff_ts(m.get("kickOffTime"))
+            if not city or not ko_ts:
+                continue
+            # Only fetch forecast for upcoming matches within 7 days
+            if ko_ts < now - 7200 or ko_ts > now + 7 * 86400:
+                continue
+            targets.append((mid, city, country, float(ko_ts)))
+
+        if not targets:
+            return len(self.match_weather)
+
+        sem = asyncio.Semaphore(6)
+        geo_dirty = False
+
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            # Step 1: Geocode uncached cities via free Open-Meteo Geocoding API
+            unique_cities = {(c, co) for _, c, co, _ in targets}
+            for city, country in unique_cities:
+                gkey = f"{city.lower()}|{country.lower()}"
+                if gkey in geo_cache:
+                    continue
+                try:
+                    r = await client.get(
+                        "https://geocoding-api.open-meteo.com/v1/search",
+                        params={"name": city, "count": 3, "language": "en", "format": "json"},
+                    )
+                    if r.status_code == 200:
+                        results = r.json().get("results") or []
+                        chosen = None
+                        if country:
+                            cl = country.lower()
+                            chosen = next((x for x in results if cl in (x.get("country") or "").lower()), None)
+                        if not chosen and results:
+                            chosen = results[0]
+                        if chosen and chosen.get("latitude") is not None and chosen.get("longitude") is not None:
+                            geo_cache[gkey] = {"lat": float(chosen["latitude"]), "lon": float(chosen["longitude"])}
+                        else:
+                            geo_cache[gkey] = None
+                        geo_dirty = True
+                except Exception:
+                    pass
+
+            # Step 2: Fetch kickoff hourly weather via free Open-Meteo Forecast API
+            async def _fetch_wx(mid: str, city: str, country: str, ko_ts: float) -> None:
+                gkey = f"{city.lower()}|{country.lower()}"
+                coords = geo_cache.get(gkey)
+                if not coords:
+                    return
+                dt_utc = datetime.fromtimestamp(ko_ts, tz=timezone.utc)
+                date_str = dt_utc.strftime("%Y-%m-%d")
+                target_hr = dt_utc.strftime("%Y-%m-%dT%H:00")
+                async with sem:
+                    try:
+                        r = await client.get(
+                            "https://api.open-meteo.com/v1/forecast",
+                            params={
+                                "latitude": coords["lat"],
+                                "longitude": coords["lon"],
+                                "hourly": "temperature_2m,precipitation,wind_speed_10m",
+                                "start_date": date_str,
+                                "end_date": date_str,
+                                "timezone": "UTC",
+                            },
+                        )
+                        if r.status_code != 200:
+                            return
+                        hr = r.json().get("hourly") or {}
+                        times = hr.get("time") or []
+                        if target_hr in times:
+                            idx = times.index(target_hr)
+                        elif times:
+                            idx = min(dt_utc.hour, len(times) - 1)
+                        else:
+                            return
+                        temp_c = _parse_float((hr.get("temperature_2m") or [None])[idx])
+                        precip_mm = _parse_float((hr.get("precipitation") or [None])[idx])
+                        wind_kmh = _parse_float((hr.get("wind_speed_10m") or [None])[idx])
+                        risk = "CLEAR"
+                        label = "天氣良好"
+                        if precip_mm is not None and precip_mm >= 4.0:
+                            risk = "HEAVY_RAIN"
+                            label = f"開波大雨 ({precip_mm:.1f}mm/h)"
+                        elif wind_kmh is not None and wind_kmh >= 30.0:
+                            risk = "HIGH_WIND"
+                            label = f"開波強風 ({wind_kmh:.0f}km/h)"
+                        elif precip_mm is not None and precip_mm >= 1.5:
+                            risk = "RAIN"
+                            label = f"有雨 ({precip_mm:.1f}mm/h)"
+                        elif temp_c is not None and temp_c >= 33.0:
+                            risk = "EXTREME_HEAT"
+                            label = f"酷熱 ({temp_c:.0f}°C)"
+                        self.match_weather[mid] = {
+                            "city": city,
+                            "temp_c": round(temp_c, 1) if temp_c is not None else None,
+                            "precip_mm": round(precip_mm, 1) if precip_mm is not None else 0.0,
+                            "wind_kmh": round(wind_kmh, 1) if wind_kmh is not None else None,
+                            "risk": risk,
+                            "label": label,
+                            "_fetched_at": round(now, 1),
+                        }
+                    except Exception:
+                        pass
+
+            await asyncio.gather(*[_fetch_wx(m, c, co, kt) for m, c, co, kt in targets], return_exceptions=True)
+
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            if geo_dirty:
+                geo_file.write_text(json.dumps(geo_cache, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            wx_file.write_text(json.dumps(self.match_weather, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        except Exception:
+            pass
+        return len(self.match_weather)
+
 
 def american_to_decimal(ml: Any) -> Optional[float]:
     """Convert American moneyline odds (e.g. -155 -> 1.65, +400 -> 5.00) to decimal odds."""
@@ -1844,9 +1994,75 @@ def _parse_espn_summary(sd: Dict[str, Any]) -> Dict[str, Any]:
                 "ftag": int(ag),
             })
 
+    # Map ESPN team id -> home/away for injuries & leaders matching
+    team_side_by_id: Dict[str, str] = {}
+    team_side_by_name: Dict[str, str] = {}
+    for comp in ((sd.get("header") or {}).get("competitions") or [])[:1]:
+        for c in (comp.get("competitors") or []):
+            ha = (c.get("homeAway") or "").lower()
+            t = c.get("team") or {}
+            tid = str(t.get("id") or "")
+            tname = (t.get("displayName") or "").lower()
+            if ha in ("home", "away"):
+                if tid:
+                    team_side_by_id[tid] = ha
+                if tname:
+                    team_side_by_name[tname] = ha
+
+    # Official injury & suspension list per side
+    injuries: Dict[str, List[Dict[str, str]]] = {"home": [], "away": []}
+    for inj_grp in (sd.get("injuries") or []):
+        t = inj_grp.get("team") or {}
+        ha = team_side_by_id.get(str(t.get("id") or "")) or team_side_by_name.get((t.get("displayName") or "").lower())
+        if ha not in ("home", "away"):
+            continue
+        for item in (inj_grp.get("injuries") or []):
+            nm = ((item.get("athlete") or {}).get("displayName") or "").strip()
+            st = (item.get("status") or (item.get("type") or {}).get("description") or "").strip()
+            if nm:
+                injuries[ha].append({"name": nm, "status": st or "Out"})
+
+    # Season team top scorers (leaders) to cross-check against injuries & confirmed starting XI
+    leaders: Dict[str, Dict[str, Any]] = {"home": {}, "away": {}}
+    for lg in (sd.get("leaders") or []):
+        t = lg.get("team") or {}
+        ha = team_side_by_id.get(str(t.get("id") or "")) or team_side_by_name.get((t.get("displayName") or "").lower())
+        if ha not in ("home", "away"):
+            continue
+        for cat in (lg.get("leaders") or []):
+            cname = (cat.get("name") or cat.get("displayName") or "").lower()
+            if "goal" in cname and "assist" not in cname:
+                top_l = (cat.get("leaders") or [None])[0]
+                if top_l:
+                    nm = ((top_l.get("athlete") or {}).get("displayName") or "").strip()
+                    val = _parse_float(top_l.get("value"))
+                    if nm:
+                        leaders[ha] = {"top_scorer": nm, "goals": int(val) if val is not None else None}
+                break
+
+    # Assigned match official (referee) & venue city for weather lookup
+    game_info = sd.get("gameInfo") or {}
+    official = None
+    for off in (game_info.get("officials") or []):
+        fn = (off.get("fullName") or off.get("displayName") or "").strip()
+        if fn:
+            official = fn
+            break
+    ven_raw = game_info.get("venue") or {}
+    addr = ven_raw.get("address") or {}
+    venue = {
+        "name": (ven_raw.get("fullName") or "").strip() or None,
+        "city": (addr.get("city") or "").strip() or None,
+        "country": (addr.get("country") or "").strip() or None,
+    } if (ven_raw.get("fullName") or addr.get("city")) else None
+
     return {
         "intl_odds": intl_odds,
         "lineups": lineups if (lineups["home"] or lineups["away"]) else None,
+        "injuries": injuries if (injuries["home"] or injuries["away"]) else None,
+        "leaders": leaders if (leaders["home"] or leaders["away"]) else None,
+        "official": official,
+        "venue": venue,
         "h2h": h2h,
     }
 

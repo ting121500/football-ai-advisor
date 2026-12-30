@@ -41,6 +41,7 @@ async def export_all() -> Dict[str, Any]:
             data_hub.hydrate_espn_summaries_for_matches(all_matches),
             news_engine.hydrate_for_matches(all_matches),
         )
+        await data_hub.hydrate_weather_for_matches(all_matches)
 
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     DATA_OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -232,6 +233,8 @@ async def export_all() -> Dict[str, Any]:
                         "lock_status": lock_status,
                         "sharp_edge_pct": bp.get("sharp_edge_pct"),
                         "market_vig_pct": bp.get("market_vig_pct"),
+                        "key_absence_risk": bool((an.get("match_context") or {}).get("home_key_absent") or (an.get("match_context") or {}).get("away_key_absent")),
+                        "weather_alert": ((an.get("match_context") or {}).get("weather") or {}).get("label") if (an.get("match_context") or {}).get("weather_heavy") else None,
                         "odds_movement": {
                             "has_steam": bool(om and om["has_steam"]),
                             "has_drift": bool(om and om["has_drift"]),
