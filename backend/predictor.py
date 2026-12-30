@@ -2173,10 +2173,17 @@ class FootballPredictorEngine:
         return bool(bt_mk.get("allow_in_top_picks", False))
 
     def _calibrate_prob(self, market: str, prob_01: float) -> float:
+        p = float(np.clip(prob_01, 0.02, 0.98))
         cal = self.calibrators.get(market)
         if cal and len(cal.x_knots) >= 2:
-            return cal.predict_one(prob_01)
-        return float(np.clip(prob_01, 0.02, 0.98))
+            if market in ("HDC", "HIL", "CHL", "FHL"):
+                if p < 0.5:
+                    return float(np.clip(1.0 - cal.predict_one(1.0 - p), 0.02, 0.98))
+                return float(np.clip(cal.predict_one(p), 0.02, 0.98))
+            # 3-way HAD: PAV was fitted only on top-class >= x_knots[0]; keep temp-calibrated p below knot
+            if p >= float(cal.x_knots[0]):
+                return float(np.clip(cal.predict_one(p), 0.02, 0.98))
+        return p
 
     # -----------------------------------------------------------------------
     # Analyze a Single Live Match (All 7 Markets + Calibrated ML v6 + Mode C)
