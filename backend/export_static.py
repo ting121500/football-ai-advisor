@@ -150,8 +150,18 @@ async def export_all() -> Dict[str, Any]:
                     )
                     cons_bonus = 6.0 if an["consensus"]["stable"] else -12.0
                     steam_bonus = 4.0 if st.get("support_steam") else 0.0
+                    sharp_bonus = 5.0 if st.get("sharp_confirmed") else 0.0
                     af_delta = float((an.get("all_factor_verdict") or {}).get("delta_total") or 0.0)
-                    # Option 2 ROI-First + All-Factor ranking
+                    lu_data = an.get("lineups") or {}
+                    lineup_confirmed = bool(lu_data.get("home") and lu_data.get("away"))
+                    ko_ts_m = m.get("kickOffTs")
+                    lead_mins = ((float(ko_ts_m) - now) / 60.0) if ko_ts_m else None
+                    lock_status = (
+                        "LOCKED_FINAL"
+                        if (lineup_confirmed or (lead_mins is not None and lead_mins <= 120.0))
+                        else "EARLY_WATCH"
+                    )
+                    # Profit-First ROI + Sharp Edge + All-Factor ranking
                     rank_score = (
                         max(min(bp["ev"], 14.0), -6.0) * 2.10
                         + bp["prob"] * 0.55
@@ -159,6 +169,7 @@ async def export_all() -> Dict[str, Any]:
                         + cons_bonus
                         + tier_bonus
                         + steam_bonus
+                        + sharp_bonus
                         + af_delta * 0.65
                     )
                     top_pick_candidates.append({
@@ -175,6 +186,10 @@ async def export_all() -> Dict[str, Any]:
                         "consensus": an["consensus"],
                         "sniper_tier": st,
                         "suggested_units": an["summary"].get("suggested_units", 0.0),
+                        "lineup_confirmed": lineup_confirmed,
+                        "lock_status": lock_status,
+                        "sharp_edge_pct": bp.get("sharp_edge_pct"),
+                        "market_vig_pct": bp.get("market_vig_pct"),
                         "odds_movement": {
                             "has_steam": bool(om and om["has_steam"]),
                             "has_drift": bool(om and om["has_drift"]),
@@ -240,6 +255,7 @@ async def export_all() -> Dict[str, Any]:
 
     bt_public = {
         "market_baseline": (predictor.backtest_report or {}).get("market_baseline"),
+        "profit_simulation": (predictor.backtest_report or {}).get("profit_simulation"),
         "league_skill": (predictor.backtest_report or {}).get("league_skill"),
         "markets": (predictor.backtest_report or {}).get("markets"),
     }

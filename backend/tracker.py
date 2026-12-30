@@ -353,12 +353,17 @@ class PredictionTracker:
             pass
 
     def record_picks(self, picks: List[Dict[str, Any]], now_ts: Optional[float] = None) -> int:
-        """Lock up to 6 new upcoming high-tier picks (S or A tier) per match without overwriting existing entries."""
+        """Lock upcoming S/A picks within the pre-kickoff window (<= 2h or confirmed lineups), capped at 6.0u/day."""
         now = time.time() if now_ts is None else now_ts
         existing_ids = {str(e.get("match_id")) for e in self.entries}
+        daily_units: Dict[str, float] = {}
+        for e in self.entries:
+            dk = str(e.get("kickOffTime") or "")[:10]
+            if dk:
+                daily_units[dk] = daily_units.get(dk, 0.0) + float(e.get("stake_units") or 1.0)
         added = 0
 
-        for p in picks[:8]:
+        for p in picks[:10]:
             mid = str(p.get("match_id") or "")
             if not mid or mid in existing_ids:
                 continue
@@ -375,6 +380,15 @@ class PredictionTracker:
 
             ko_ts_val = p.get("kickOffTs") or parse_kickoff_ts(p.get("kickOffTime"))
             lead_h = round(max(0.0, (float(ko_ts_val) - now) / 3600.0), 1) if ko_ts_val else None
+            lineup_ok = bool(p.get("lineup_confirmed"))
+            # v9 Pre-Kickoff Lock Window: only lock within <= 2.0h of kickoff or once starting XI is confirmed
+            if not lineup_ok and (lead_h is None or lead_h > 2.0):
+                continue
+
+            stake_u = float(bp.get("suggested_units") or 1.0)
+            day_key = str(p.get("kickOffTime") or "")[:10]
+            if day_key and (daily_units.get(day_key, 0.0) + stake_u) > 6.0:
+                continue
 
             self.entries.append({
                 "match_id": mid,
@@ -383,6 +397,9 @@ class PredictionTracker:
                 "kickOffTs": ko_ts_val,
                 "recorded_at": round(now, 1),
                 "lead_hours": lead_h,
+                "lineup_confirmed": lineup_ok,
+                "sharp_edge_pct": bp.get("sharp_edge_pct"),
+                "market_vig_pct": bp.get("market_vig_pct"),
                 "tournament": (p.get("tournament") or {}).get("name_ch") or "",
                 "home_ch": (p.get("homeTeam") or {}).get("name_ch") or "",
                 "away_ch": (p.get("awayTeam") or {}).get("name_ch") or "",
@@ -396,7 +413,7 @@ class PredictionTracker:
                 "odds": float(bp["odds"]),
                 "closing_odds": float(bp["odds"]),
                 "clv_pct": 0.0,
-                "stake_units": float(bp.get("suggested_units") or 1.0),
+                "stake_units": stake_u,
                 "prob": float(bp.get("prob") or 0.0),
                 "ev": float(bp.get("ev") or 0.0),
                 "confidence_pct": int(p.get("confidence_pct") or 0),
@@ -408,6 +425,8 @@ class PredictionTracker:
                 "settled_at": None,
             })
             existing_ids.add(mid)
+            if day_key:
+                daily_units[day_key] = daily_units.get(day_key, 0.0) + stake_u
             added += 1
             if added >= 6:
                 break

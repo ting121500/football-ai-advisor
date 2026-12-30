@@ -223,7 +223,7 @@ function renderStateBox(title, desc, actionLabel = "", actionId = "") {
 
 function updateStatusBanner() {
   const updTime = fmtHktTime(state.snapshotFetchedAt);
-  els.statusLine.textContent = updTime ? `v8 · 更新：${updTime}` : "v8";
+  els.statusLine.textContent = updTime ? `v9 · 更新：${updTime}` : "v9";
 }
 
 async function fetchStaticSnapshot() {
@@ -255,7 +255,7 @@ async function fetchMatches(refresh = false) {
     renderLeaguePills();
     renderMatchList();
   } catch (err) {
-    els.statusLine.textContent = "v8 · 連線失敗";
+    els.statusLine.textContent = "v9 · 連線失敗";
     els.matchList.innerHTML = renderStateBox(
       "無法讀取即時賽事",
       err.message || "請檢查網絡連線後再試。",
@@ -441,6 +441,8 @@ async function showTopPicks() {
             <div class="u-row-8">
               ${state.picksTab === "high_win" ? `<span class="tag tag-accent">高勝率 >= 65%</span>` : tierTagHtml(p.sniper_tier)}
               ${state.picksTab !== "high_win" && p.suggested_units > 0 ? `<span class="tag mono">注碼 ${Number(p.suggested_units).toFixed(1)}u</span>` : ""}
+              ${p.lock_status === "LOCKED_FINAL" ? `<span class="tag tag-accent">${p.lineup_confirmed ? "已確認正選" : "臨場已鎖定"}</span>` : (p.lock_status === "EARLY_WATCH" ? `<span class="tag">早盤觀察中</span>` : "")}
+              ${p.sharp_edge_pct !== null && p.sharp_edge_pct !== undefined && Number(p.sharp_edge_pct) >= 1.0 ? `<span class="tag tag-seal mono">銳盤錯價 +${Number(p.sharp_edge_pct).toFixed(1)}%</span>` : ""}
               ${p.all_factor && p.all_factor.score !== null && p.all_factor.score !== undefined ? `<span class="tag tag-seal mono">綜合 ${p.all_factor.score}</span>` : ""}
               ${p.sniper_tier?.news_risk ? `<span class="quiet-flag is-danger"><span class="status-dot is-danger" aria-hidden="true"></span>新聞警號</span>` : ""}
               ${p.odds_movement?.has_steam ? `<span class="quiet-flag is-amber">急跌水</span>` : ""}
@@ -712,7 +714,7 @@ async function showTracker() {
             mktBase && mktBase.mkt_log_loss_1x2
               ? `<div class="kpi-row u-mb-16">
                   <div class="kpi-cell">
-                    <div class="kpi-label">ML v8 Log-Loss</div>
+                    <div class="kpi-label">ML v9 Log-Loss</div>
                     <div class="kpi-value is-accent">${mktBase.ml_log_loss_1x2}</div>
                   </div>
                   <div class="kpi-cell">
@@ -724,8 +726,8 @@ async function showTracker() {
                     <div class="kpi-value">${mktBase.ml_accuracy_1x2}% / ${mktBase.mkt_accuracy_1x2}%</div>
                   </div>
                   <div class="kpi-cell">
-                    <div class="kpi-label">對比樣本數</div>
-                    <div class="kpi-value">${(mktBase.samples || 0).toLocaleString()}</div>
+                    <div class="kpi-label">${mInfo.val_ev_bets ? "樣本外 +EV 實測 ROI" : "對比樣本數"}</div>
+                    <div class="kpi-value ${Number(mInfo.val_ev_roi) > 0 ? "is-accent" : ""}">${mInfo.val_ev_bets ? `${Number(mInfo.val_ev_roi) > 0 ? "+" : ""}${mInfo.val_ev_roi}% (${Number(mInfo.val_ev_bets).toLocaleString()} 注)` : (mktBase.samples || 0).toLocaleString()}</div>
                   </div>
                 </div>`
               : ""

@@ -25,7 +25,7 @@ import numpy as np
 from .data_fetcher import CACHE_DIR
 from .tracker import settle_bet
 
-CALIBRATION_PATH = CACHE_DIR / "calibration_v8.json"
+CALIBRATION_PATH = CACHE_DIR / "calibration_v9.json"
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +273,9 @@ def run_multi_market_backtest(
     rec_hil: List[Tuple[float, float, float, int]] = []
     rec_chl: List[Tuple[float, float, float, int]] = []
     rec_fhl: List[Tuple[float, float, float, int]] = []
+    # Out-of-sample +EV profit simulation records on val[n//2:]: (idx, market, raw_p, odds, prof)
+    sim_ev_bets: List[Tuple[int, str, float, float, float]] = []
+    sim_half_idx = n // 2
 
     # Per-league out-of-sample predictability scoring (League Skill Gating)
     lg_buckets: Dict[str, List[Tuple[float, float, float]]] = {}  # lg -> [(nll, hit, top_p)]
@@ -309,6 +312,9 @@ def run_multi_market_backtest(
             hit_c = 1.0 if actual_1x2 == top_c else 0.0
             prof_c = (od_c - 1.0) if hit_c > 0.5 else -1.0
             rec_had.append((float(mlp[top_c]), hit_c, prof_c, i))
+            if i >= sim_half_idx and 1.72 <= od_c <= 2.85 and float(mlp[top_c]) >= 0.50:
+                if (float(mlp[top_c]) * od_c - 1.0) >= 0.055:
+                    sim_ev_bets.append((i, "HAD", float(mlp[top_c]), float(od_c), float(prof_c)))
 
         # HIL (2.5 line)
         oo, ou = m.get("oo"), m.get("ou")
@@ -320,6 +326,8 @@ def run_multi_market_backtest(
             outcome, prof = settle_bet("HIL", side_o, "2.5", odd_o, hg, ag)
             if outcome in ("WIN", "LOSE"):
                 rec_hil.append((raw_p, 1.0 if outcome == "WIN" else 0.0, float(prof), i))
+                if i >= sim_half_idx and 1.72 <= odd_o <= 2.85 and raw_p >= 0.50 and (raw_p * odd_o - 1.0) >= 0.035:
+                    sim_ev_bets.append((i, "HIL", float(raw_p), float(odd_o), float(prof)))
 
         # HDC (Asian Handicap using calibrated score matrix)
         ah_line = m.get("ah_line")
@@ -347,6 +355,8 @@ def run_multi_market_backtest(
             if outcome in ("WIN", "HALF_WIN", "LOSE", "HALF_LOSS") and prof is not None:
                 hit_h = 1.0 if outcome in ("WIN", "HALF_WIN") else 0.0
                 rec_hdc.append((raw_p, hit_h, float(prof), i))
+                if i >= sim_half_idx and 1.72 <= odd_h <= 2.85 and raw_p >= 0.50 and (raw_p * odd_h - 1.0) >= 0.035:
+                    sim_ev_bets.append((i, "HDC", float(raw_p), float(odd_h), float(prof)))
 
         # CHL (Corner calibration on 9.5 & 10.5 lines — no historical corner odds)
         hc, ac = m.get("hc"), m.get("ac")
@@ -496,9 +506,42 @@ def run_multi_market_backtest(
             "tier": tier,
         }
 
+    # Out-of-sample +EV Golden-Band profit simulation (1 bet per match max: highest EV)
+    best_per_match: Dict[int, Tuple[int, str, float, float, float]] = {}
+    for row in sim_ev_bets:
+        ev_r = row[2] * row[3] - 1.0
+        prev = best_per_match.get(row[0])
+        if prev is None or ev_r > (prev[2] * prev[3] - 1.0):
+            best_per_match[row[0]] = row
+    ordered_sim = [best_per_match[k] for k in sorted(best_per_match.keys())]
+    if ordered_sim:
+        cum = 0.0
+        peak = 0.0
+        max_dd = 0.0
+        wins_sim = 0
+        for _, _, _, _, pf in ordered_sim:
+            cum += pf
+            if pf > 0:
+                wins_sim += 1
+            if cum > peak:
+                peak = cum
+            dd = peak - cum
+            if dd > max_dd:
+                max_dd = dd
+        profit_simulation = {
+            "bets": len(ordered_sim),
+            "hit_rate": round(wins_sim / len(ordered_sim) * 100.0, 1),
+            "net_profit_u": round(cum, 2),
+            "roi_pct": round(cum / len(ordered_sim) * 100.0, 2),
+            "max_drawdown_u": round(max_dd, 2),
+        }
+    else:
+        profit_simulation = {"bets": 0, "hit_rate": None, "net_profit_u": 0.0, "roi_pct": None, "max_drawdown_u": 0.0}
+
     report = {
-        "version": "v8",
+        "version": "v9",
         "market_baseline": market_baseline,
+        "profit_simulation": profit_simulation,
         "league_skill": league_skill,
         "markets": {
             "HAD": sum_had,
@@ -525,8 +568,8 @@ def run_multi_market_backtest(
     return report
 
 
-def load_calibration_v8() -> Optional[Dict[str, Any]]:
-    for path in (CALIBRATION_PATH, CACHE_DIR / "calibration_v7.json"):
+def load_calibration_v9() -> Optional[Dict[str, Any]]:
+    for path in (CALIBRATION_PATH, CACHE_DIR / "calibration_v8.json", CACHE_DIR / "calibration_v7.json"):
         if path.exists():
             try:
                 return json.loads(path.read_text(encoding="utf-8"))
@@ -535,5 +578,6 @@ def load_calibration_v8() -> Optional[Dict[str, Any]]:
     return None
 
 
-load_calibration_v7 = load_calibration_v8
-load_calibration_v6 = load_calibration_v8
+load_calibration_v8 = load_calibration_v9
+load_calibration_v7 = load_calibration_v9
+load_calibration_v6 = load_calibration_v9

@@ -23,7 +23,7 @@ import numpy as np
 from scipy.optimize import minimize, minimize_scalar
 from scipy.stats import nbinom, poisson
 
-from .backtest import IsotonicCalibratorNP, load_calibration_v8, run_multi_market_backtest
+from .backtest import IsotonicCalibratorNP, load_calibration_v9, run_multi_market_backtest
 from .data_fetcher import (
     CACHE_DIR,
     HKJC_TO_FD_LEAGUE,
@@ -37,8 +37,8 @@ from .data_fetcher import (
 MAX_GOALS = 8
 MAX_HALF_GOALS = 5
 MAX_CORNERS = 26
-MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v8.npz"
-MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v8.json"
+MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v9.npz"
+MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v9.json"
 
 FEATURE_NAMES = (
     "elo_diff", "ppg3_diff", "ppg5_diff", "ppg10_diff", "sos_ppg5_diff",
@@ -53,6 +53,7 @@ FEATURE_NAMES = (
     "tsr_diff", "sotr_diff", "congestion_14d_diff", "red_card_luck_diff",
     "cards_for_diff", "sharp_vs_avg_h", "sharp_vs_avg_a",
     "tactical_counter_passive", "tactical_siege_mismatch", "ht_goal_pace_sum", "xg_proxy_diff",
+    "market_vig", "venue_momentum_diff", "sos_overperf_diff", "def_luck_diff",
 )
 # Core market, Elo, expected goals, Pi-ratings, TSR, and league baseline features protected from pruning
 PROTECTED_1X2_FEATURES = {0, 2, 17, 18, 19, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 42, 44, 45}
@@ -1149,6 +1150,15 @@ class TeamRatingState:
         ht_goal_pace_sum = exp_ht_h + exp_ht_a
         xg_proxy_diff = (h5["sotr"] * self.shot_conv[h_key] - a5["sotr"] * self.shot_conv[a_key]) * 3.0
 
+        # v9 Anti-Public-Bias & Market Pricing Features
+        if oh and od and oa and oh > 1.0 and od > 1.0 and oa > 1.0:
+            market_vig = float(np.clip((1.0 / oh + 1.0 / od + 1.0 / oa) - 1.0, 0.0, 0.30))
+        else:
+            market_vig = 0.06
+        venue_momentum_diff = (hh["ppg"] - h5["ppg"]) - (aa["ppg"] - a5["ppg"])
+        sos_overperf_diff = (h5["ppg"] - h5["sos_ppg"]) - (a5["ppg"] - a5["sos_ppg"])
+        def_luck_diff = (h5["xga"] - h5["ga"]) - (a5["xga"] - a5["ga"])
+
         feats = np.array([
             elo_diff,                               # 0
             h3["ppg"] - a3["ppg"],                  # 1
@@ -1205,6 +1215,10 @@ class TeamRatingState:
             tac_siege_mismatch,                     # 52 (High-press vs low-block siege mismatch)
             ht_goal_pace_sum,                       # 53 (First-half combined goal pace)
             xg_proxy_diff,                          # 54 (Shot-on-target x conversion xG proxy diff)
+            market_vig,                             # 55 (1X2 bookmaker overround / vig)
+            venue_momentum_diff,                    # 56 (Venue-split form premium over overall form)
+            sos_overperf_diff,                      # 57 (Schedule-inflation detector: PPG vs SoS PPG)
+            def_luck_diff,                          # 58 (Defensive / GK luck regression: xGA - GA)
         ], dtype=float)
         return feats, dc_prior
 
@@ -1530,7 +1544,7 @@ class FootballPredictorEngine:
                     meta = json.load(f)
                 if meta.get("n_samples") == n_samples and n_samples > 500:
                     self._load_weights(np.load(MODEL_CACHE_PATH), meta)
-                    self._load_calibrators_from_report(load_calibration_v8())
+                    self._load_calibrators_from_report(load_calibration_v9())
                     self.metrics["espn_teams_tracked"] = len(self.hub.espn_standings) + len(self.hub.espn_womens_standings)
                     self.metrics["espn_history_matches"] = len(self.hub.espn_historical_matches)
                     self._ready = True
@@ -1879,7 +1893,7 @@ class FootballPredictorEngine:
         self._load_calibrators_from_report(bt_report)
 
         self.metrics = {
-            "status": "trained_v8",
+            "status": "trained_v9",
             "ensemble_models": 10,
             "wf_cv_folds": 5,
             "wf_cv_log_loss_1x2": round(wf_cv_ll_1x2, 4),
@@ -2446,20 +2460,27 @@ class FootballPredictorEngine:
                 intl_p_h = io_item["prob_H"] / 100.0
                 intl_p_d = io_item["prob_D"] / 100.0
                 intl_p_a = io_item["prob_A"] / 100.0
+                hk_oh = float((odds.get("HAD") or {}).get("H") or 0.0)
+                hk_od = float((odds.get("HAD") or {}).get("D") or 0.0)
+                hk_oa = float((odds.get("HAD") or {}).get("A") or 0.0)
                 intl_comparison = {
                     "provider": io_item["provider"],
                     "H": io_item.get("H"), "D": io_item.get("D"), "A": io_item.get("A"),
                     "prob_H": io_item["prob_H"], "prob_D": io_item["prob_D"], "prob_A": io_item["prob_A"],
                     "over_under": io_item.get("over_under"),
                     "hkjc_edge_H": round((intl_p_h - mp_h) * 100.0, 1) if mp_h else 0.0,
+                    "hkjc_edge_D": round((intl_p_d - mp_d) * 100.0, 1) if mp_d else 0.0,
                     "hkjc_edge_A": round((intl_p_a - mp_a) * 100.0, 1) if mp_a else 0.0,
+                    "intl_ev_H": round((intl_p_h * hk_oh - 1.0) * 100.0, 1) if hk_oh > 1.0 else None,
+                    "intl_ev_D": round((intl_p_d * hk_od - 1.0) * 100.0, 1) if hk_od > 1.0 else None,
+                    "intl_ev_A": round((intl_p_a * hk_oa - 1.0) * 100.0, 1) if hk_oa > 1.0 else None,
                 }
                 break
         if intl_p_h is not None and intl_p_d is not None and intl_p_a is not None:
-            # Blend 12% international sharp consensus into final 1X2 probabilities
-            final_h = 0.88 * final_h + 0.12 * intl_p_h
-            final_d = 0.88 * final_d + 0.12 * intl_p_d
-            final_a = 0.88 * final_a + 0.12 * intl_p_a
+            # v9: Blend 22% international sharp consensus into final 1X2 probabilities
+            final_h = 0.78 * final_h + 0.22 * intl_p_h
+            final_d = 0.78 * final_d + 0.22 * intl_p_d
+            final_a = 0.78 * final_a + 0.22 * intl_p_a
 
         # v7: Standings stakes / motivation proxy nudge (late-season title/Europe/relegation urgency)
         h_stakes = self.hub.compute_stakes_proxy(h_espn, tourn_code)
@@ -2900,10 +2921,43 @@ class FootballPredictorEngine:
                 fl = h_fl if h_sc <= a_sc else a_fl
                 news_risk_msg = f"新聞風險提示：{who}近期出現重要陣容新聞（{fl or '傷停警號'}），可能影響入球節奏，請先查閱新聞詳情。"
 
+        # Compute exact HKJC market vig% and Sharp International Edge% for best_pick
+        bp_vig_pct: Optional[float] = None
+        bp_sharp_edge_pct: Optional[float] = None
+        if best_pick:
+            mk_b = best_pick.get("market") or ""
+            sd_b = best_pick.get("code") or best_pick.get("side") or ""
+            ln_b = best_pick.get("line")
+            if mk_b in ("HAD", "FHA"):
+                pl = odds.get(mk_b) or {}
+                vals = [float(pl.get(k) or 0.0) for k in ("H", "D", "A")]
+                if all(v > 1.0 for v in vals):
+                    bp_vig_pct = round((sum(1.0 / v for v in vals) - 1.0) * 100.0, 1)
+            elif mk_b in ("HDC", "HIL", "CHL", "FHL", "FCH"):
+                for item in (odds.get(mk_b) or []):
+                    if ln_b is None or str(item.get("condition") or "").strip() == str(ln_b).strip():
+                        v1 = float(item.get("H") or 0.0)
+                        v2 = float(item.get("A" if mk_b == "HDC" else "L") or 0.0)
+                        if v1 > 1.0 and v2 > 1.0:
+                            bp_vig_pct = round((1.0 / v1 + 1.0 / v2 - 1.0) * 100.0, 1)
+                        break
+            if intl_comparison:
+                if mk_b == "HAD" and sd_b in ("H", "D", "A"):
+                    ev_k = intl_comparison.get(f"intl_ev_{sd_b}")
+                    if ev_k is not None:
+                        bp_sharp_edge_pct = float(ev_k)
+                elif mk_b == "HDC" and sd_b in ("H", "A"):
+                    ed_k = intl_comparison.get(f"hkjc_edge_{sd_b}")
+                    if ed_k is not None:
+                        bp_sharp_edge_pct = float(ed_k)
+            best_pick["market_vig_pct"] = bp_vig_pct
+            best_pick["sharp_edge_pct"] = bp_sharp_edge_pct
+
         confidence = self._compute_confidence(best_pick, data_level, consensus_info)
         sniper_tier = self._classify_sniper_tier(
             best_pick, data_level, consensus_info, odds_movement,
             league_code=fd_lg_for_gate, news_risk=news_risk,
+            market_vig_pct=bp_vig_pct, sharp_edge_pct=bp_sharp_edge_pct,
         )
         # All-Factor severe risk downgrade: if >= 2 risk factors and net delta <= -10, downgrade A/S to NO_BET
         if best_af and best_af["risk_count"] >= 2 and best_af["delta_total"] <= -10.0 and sniper_tier["tier"] != "NO_BET":
@@ -2915,16 +2969,19 @@ class FootballPredictorEngine:
                 "support_steam": sniper_tier.get("support_steam", False),
                 "adverse_drift": sniper_tier.get("adverse_drift", False),
                 "news_risk": news_risk,
+                "sharp_confirmed": sniper_tier.get("sharp_confirmed", False),
             }
 
         all_factor_verdict = self._build_all_factor_verdict(
             best_pick=best_pick, best_af=best_af, sniper_tier=sniper_tier,
             switched_from=switched_from,
         )
+        lg_tier_for_stake = ((self.backtest_report.get("league_skill") or {}).get(fd_lg_for_gate or "") or {}).get("tier") or "B"
         suggested_units = self._compute_kelly_stake(
             best_pick=best_pick,
             sniper_tier=sniper_tier,
             risk_count=int((best_af or {}).get("risk_count") or 0),
+            league_tier=lg_tier_for_stake,
         )
         if best_pick is not None:
             best_pick["suggested_units"] = suggested_units
@@ -3177,6 +3234,8 @@ class FootballPredictorEngine:
         odds_movement: Optional[Dict[str, Any]],
         league_code: Optional[str] = None,
         news_risk: bool = False,
+        market_vig_pct: Optional[float] = None,
+        sharp_edge_pct: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Classify match into S-Tier Sniper / A-Tier Pick / NO_BET Skip Guard."""
         support_steam = False
@@ -3216,7 +3275,15 @@ class FootballPredictorEngine:
             return {
                 "tier": "NO_BET", "label": "🛑 建議觀望 / 跳過", "short_label": "升水警號",
                 "reason": "心水方向臨場出現明顯升水（資金流出），與模型方向背馳，為保本金建議觀望。",
-                "support_steam": False, "adverse_drift": True,
+                "support_steam": False, "adverse_drift": True, "sharp_confirmed": False,
+            }
+
+        # v9 Sharp Trap Guard: hard-block if international sharp bookmaker strongly opposes this pick
+        if sharp_edge_pct is not None and sharp_edge_pct <= -3.5:
+            return {
+                "tier": "NO_BET", "label": "建議觀望 / 跳過", "short_label": "銳盤反對",
+                "reason": f"外圍低抽水莊家隱含值搏率偏低（{sharp_edge_pct:+.1f}%），疑似馬會高水誘盤，嚴格跳過以保本金。",
+                "support_steam": support_steam, "adverse_drift": False, "news_risk": news_risk, "sharp_confirmed": False,
             }
 
         prob = float(best_pick.get("prob") or 0.0)
@@ -3227,8 +3294,13 @@ class FootballPredictorEngine:
         lg_skill = (self.backtest_report.get("league_skill") or {}).get(league_code or "") or {}
         lg_tier = lg_skill.get("tier") or "B"
         tot_models = int(consensus.get("total") or 6)
+        sharp_confirmed = bool(sharp_edge_pct is not None and sharp_edge_pct >= 1.0)
+        # v9 Vig-Adjusted EV Hurdle: high-vig retail markets (>11%) require higher EV to clear margin
+        high_vig = bool(market_vig_pct is not None and market_vig_pct > 11.0)
+        min_ev_a = 5.5 if high_vig else 3.5
+        min_ev_s = 6.5 if high_vig else 5.0
 
-        # Option 2 High-ROI Golden Band: strictly require odds >= 1.72, EV >= +3.5%, calibrated prob >= 50%
+        # Profit-First Golden Band: odds 1.72-2.85, vig-adjusted EV, calibrated prob >= 50%
         is_s_tier = (
             mk_allowed
             and not news_risk
@@ -3238,16 +3310,22 @@ class FootballPredictorEngine:
             and float(consensus.get("spread_pct", 99.0)) <= 8.5
             and 1.72 <= odds_v <= 2.85
             and (
-                (prob >= 58.0 and ev >= 5.0)
-                or (prob >= 55.0 and ev >= 6.0 and support_steam)
+                (prob >= 58.0 and ev >= min_ev_s)
+                or (prob >= 55.0 and ev >= (min_ev_s + 1.0) and (support_steam or sharp_confirmed))
             )
         )
         if is_s_tier:
-            steam_txt = "並獲得臨場急跌水資金印證" if support_steam else "模型分歧度極低"
+            if sharp_confirmed:
+                steam_txt = f"並獲外圍銳盤錯價確認（+{sharp_edge_pct:.1f}%）"
+            elif support_steam:
+                steam_txt = "並獲得臨場急跌水資金印證"
+            else:
+                steam_txt = "模型分歧度極低"
             return {
                 "tier": "S", "label": "S 級・高回報狙擊", "short_label": "S 級狙擊",
                 "reason": f"{tot_models}/{tot_models} 模型一致（誤差 {consensus.get('spread_pct')}%），賠率 {odds_v:.2f} 具 +{ev:.1f}% 正值搏率且{steam_txt}，通過高回報黃金帶門檻。",
                 "support_steam": support_steam, "adverse_drift": False, "news_risk": False,
+                "sharp_confirmed": sharp_confirmed,
             }
 
         if (
@@ -3255,20 +3333,24 @@ class FootballPredictorEngine:
             or data_level == "market_model"
             or odds_v < 1.72
             or odds_v > 2.85
-            or ev < 3.5
+            or ev < min_ev_a
             or prob < 50.0
         ):
+            vig_note = f"（高抽水盤口 {market_vig_pct:.1f}% 需 EV >= +{min_ev_a:.1f}%）" if high_vig else ""
             return {
                 "tier": "NO_BET", "label": "建議觀望 / 跳過", "short_label": "建議跳過",
-                "reason": "未達高回報門檻（需賠率 1.72–2.85、EV >= +3.5% 且校準勝率 >= 50%），避開低賠薄水陷阱，寧缺勿濫。",
+                "reason": f"未達高回報門檻（需賠率 1.72–2.85、EV >= +{min_ev_a:.1f}% 且校準勝率 >= 50%{vig_note}），寧缺勿濫。",
                 "support_steam": support_steam, "adverse_drift": False, "news_risk": news_risk,
+                "sharp_confirmed": sharp_confirmed,
             }
 
         return {
             "tier": "A", "label": "A 級・高值搏精選", "short_label": "A 級值搏",
             "reason": f"達高回報黃金帶門檻（賠率 {odds_v:.2f} · EV +{ev:.1f}%），可按分級注碼紀律參考。"
+            + (f"（外圍銳盤確認錯價 +{sharp_edge_pct:.1f}%）" if sharp_confirmed else "")
             + ("（留意：有相關陣容新聞警號，已鎖定不可升上 S 級）" if news_risk else ""),
             "support_steam": support_steam, "adverse_drift": False, "news_risk": news_risk,
+            "sharp_confirmed": sharp_confirmed,
         }
 
     @staticmethod
@@ -3276,8 +3358,9 @@ class FootballPredictorEngine:
         best_pick: Optional[Dict[str, Any]],
         sniper_tier: Dict[str, Any],
         risk_count: int = 0,
+        league_tier: str = "B",
     ) -> float:
-        """Disciplined 1/4 Kelly tiered stake (1.0 / 1.5 / 2.0 units; hard cap 2.0u; 0.0 for NO_BET)."""
+        """Disciplined 1/4 Kelly tiered stake (1.0 / 1.5 / 2.0 units; Tier C capped at 1.0u; 0.0 for NO_BET)."""
         if not best_pick or sniper_tier.get("tier") == "NO_BET":
             return 0.0
         p = float(best_pick.get("prob") or 0.0) / 100.0
@@ -3288,6 +3371,9 @@ class FootballPredictorEngine:
         kelly_q = ((p * od - 1.0) / (od - 1.0)) * 0.25
         if kelly_q <= 0.0:
             return 0.0
+        # v9: Hard cap volatile Tier C leagues at 1.0u
+        if league_tier == "C":
+            return 1.0
         if risk_count == 0 and (
             (sniper_tier.get("tier") == "S" and kelly_q >= 0.020)
             or (ev >= 8.5 and kelly_q >= 0.025)
