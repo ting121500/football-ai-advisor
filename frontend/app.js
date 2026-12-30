@@ -420,12 +420,19 @@ async function showTopPicks() {
     }
 
     const nowMs = Date.now();
-    const freshPicks = (data.picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 8);
+    const freshPicks = (data.picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 10);
+    const freshSteady = (data.steady_picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 10);
     const freshHighWin = (data.high_win_picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 10);
+    const brakeOn = Boolean(data.drawdown_brake_active);
     state.topPicks = freshPicks;
 
     const upcomingCount = getActiveMatches().filter((m) => !isStartedNow(m, nowMs)).length;
-    const activeList = state.picksTab === "high_win" ? freshHighWin : freshPicks;
+    const activeList =
+      state.picksTab === "high_win"
+        ? freshHighWin
+        : state.picksTab === "steady"
+          ? freshSteady
+          : freshPicks;
 
     const renderPickCards = (list) =>
       list
@@ -439,8 +446,16 @@ async function showTopPicks() {
               <span class="mono">${fmtKickOff(p.kickOffTime)}</span>
             </div>
             <div class="u-row-8">
-              ${state.picksTab === "high_win" ? `<span class="tag tag-accent">高勝率 >= 65%</span>` : tierTagHtml(p.sniper_tier)}
-              ${state.picksTab !== "high_win" && p.suggested_units > 0 ? `<span class="tag mono">注碼 ${Number(p.suggested_units).toFixed(1)}u</span>` : ""}
+              ${
+                state.picksTab === "high_win"
+                  ? `<span class="tag tag-accent">高勝率 >= 65%</span>`
+                  : state.picksTab === "steady"
+                    ? `<span class="tag tag-accent">穩健中賠 1.72-2.60</span>`
+                    : tierTagHtml(p.sniper_tier)
+              }
+              ${state.picksTab === "mode_c" && p.sharp_lead_steam ? `<span class="tag tag-seal">外圍領先跌水</span>` : ""}
+              ${state.picksTab === "mode_c" && p.value_profile === "UNDERDOG_VALUE" ? `<span class="tag tag-amber">冷門價值盤</span>` : ""}
+              ${state.picksTab === "mode_c" && p.suggested_units > 0 ? `<span class="tag mono">1/5 Kelly ${Number(p.suggested_units).toFixed(1)}u</span>` : ""}
               ${p.lock_status === "LOCKED_FINAL" ? `<span class="tag tag-accent">${p.lineup_confirmed ? "已確認正選" : "臨場已鎖定"}</span>` : (p.lock_status === "EARLY_WATCH" ? `<span class="tag">早盤觀察中</span>` : "")}
               ${p.sharp_edge_pct !== null && p.sharp_edge_pct !== undefined && Number(p.sharp_edge_pct) >= 1.0 ? `<span class="tag tag-seal mono">銳盤錯價 +${Number(p.sharp_edge_pct).toFixed(1)}%</span>` : ""}
               ${p.all_factor && p.all_factor.score !== null && p.all_factor.score !== undefined ? `<span class="tag tag-seal mono">綜合 ${p.all_factor.score}</span>` : ""}
@@ -478,20 +493,29 @@ async function showTopPicks() {
             "查看全部球賽",
             "gotoMatchesBtn"
           )
-        : renderStateBox(
-            "今日暫無達標高回報場次（寧缺勿濫）",
-            `已掃描 ${upcomingCount} 場未開波賽事，但未有場次同時通過高回報黃金帶門檻（賠率 1.72 至 2.85、EV >= +3.5% 且校準勝率 >= 50%）。你可以切換睇「高勝率 >= 65%」或保留本金。`,
-            freshHighWin.length ? `睇高勝率參考 (${freshHighWin.length} 場)` : "查看全部球賽",
-            freshHighWin.length ? "switchHighWinBtn" : "gotoMatchesBtn"
-          );
+        : state.picksTab === "steady"
+          ? renderStateBox(
+              "暫無達標穩健中賠盤場次",
+              `已掃描 ${upcomingCount} 場未開波賽事，暫未有同時符合 1.72-2.60 賠率、勝率 >= 50% 且 EV >= +2.0% 嘅場次。`,
+              "查看高盈利價值盤",
+              "switchModeCBtn"
+            )
+          : renderStateBox(
+              "今日暫無達標盈利價值盤（寧缺勿濫）",
+              `已掃描 ${upcomingCount} 場未開波賽事，但未有場次通過盈利門檻（主流盤 1.72-2.85 或冷門價值盤 2.40-4.20 且 EV >= +6.0%）。你可以切換睇「穩健中賠盤」或保留本金。`,
+              freshSteady.length ? `睇穩健中賠盤 (${freshSteady.length} 場)` : "查看全部球賽",
+              freshSteady.length ? "switchSteadyBtn" : "gotoMatchesBtn"
+            );
 
     els.contentPane.innerHTML = `
       <div class="section-head">
         <div>
           <h2>今日精選高信心重心（<span class="num">${upcomingCount}</span> 場未開波）</h2>
+          ${brakeOn ? `<p class="u-meta">回撤保護已啟動（近 10 場實戰偏弱）：建議注碼已自動減半以保護本金。</p>` : ""}
         </div>
         <div class="u-row-4" role="tablist" aria-label="精選模式切換">
-          <button class="nav-tab ${state.picksTab === "mode_c" ? "is-active" : ""}" id="tabModeC" type="button" role="tab" aria-selected="${state.picksTab === "mode_c"}">高回報精選 (${freshPicks.length})</button>
+          <button class="nav-tab ${state.picksTab === "mode_c" ? "is-active" : ""}" id="tabModeC" type="button" role="tab" aria-selected="${state.picksTab === "mode_c"}">高盈利價值盤 (${freshPicks.length})</button>
+          <button class="nav-tab ${state.picksTab === "steady" ? "is-active" : ""}" id="tabSteady" type="button" role="tab" aria-selected="${state.picksTab === "steady"}">穩健中賠盤 (${freshSteady.length})</button>
           <button class="nav-tab ${state.picksTab === "high_win" ? "is-active" : ""}" id="tabHighWin" type="button" role="tab" aria-selected="${state.picksTab === "high_win"}">高勝率 >= 65% (${freshHighWin.length})</button>
         </div>
       </div>
@@ -502,8 +526,20 @@ async function showTopPicks() {
       state.picksTab = "mode_c";
       showTopPicks();
     });
+    document.getElementById("tabSteady")?.addEventListener("click", () => {
+      state.picksTab = "steady";
+      showTopPicks();
+    });
     document.getElementById("tabHighWin")?.addEventListener("click", () => {
       state.picksTab = "high_win";
+      showTopPicks();
+    });
+    document.getElementById("switchModeCBtn")?.addEventListener("click", () => {
+      state.picksTab = "mode_c";
+      showTopPicks();
+    });
+    document.getElementById("switchSteadyBtn")?.addEventListener("click", () => {
+      state.picksTab = "steady";
       showTopPicks();
     });
     document.getElementById("switchHighWinBtn")?.addEventListener("click", () => {
@@ -726,8 +762,14 @@ async function showTracker() {
                     <div class="kpi-value">${mktBase.ml_accuracy_1x2}% / ${mktBase.mkt_accuracy_1x2}%</div>
                   </div>
                   <div class="kpi-cell">
-                    <div class="kpi-label">${mInfo.val_ev_bets ? "樣本外 +EV 實測 ROI" : "對比樣本數"}</div>
-                    <div class="kpi-value ${Number(mInfo.val_ev_roi) > 0 ? "is-accent" : ""}">${mInfo.val_ev_bets ? `${Number(mInfo.val_ev_roi) > 0 ? "+" : ""}${mInfo.val_ev_roi}% (${Number(mInfo.val_ev_bets).toLocaleString()} 注)` : (mktBase.samples || 0).toLocaleString()}</div>
+                    <div class="kpi-label">${bt?.profit_simulation?.h1?.bets ? "樣本外 H1 / H2 策略 ROI" : "樣本外 +EV 實測 ROI"}</div>
+                    <div class="kpi-value ${Number(bt?.profit_simulation?.roi_pct ?? mInfo.val_ev_roi) > 0 ? "is-accent" : ""}">${
+                      bt?.profit_simulation?.h1?.bets
+                        ? `${bt.profit_simulation.h1.roi_pct > 0 ? "+" : ""}${bt.profit_simulation.h1.roi_pct}% / ${bt.profit_simulation.h2.roi_pct > 0 ? "+" : ""}${bt.profit_simulation.h2.roi_pct}% (${bt.profit_simulation.bets}注 · DD ${bt.profit_simulation.max_drawdown_u}u)`
+                        : mInfo.val_ev_bets
+                          ? `${Number(mInfo.val_ev_roi) > 0 ? "+" : ""}${mInfo.val_ev_roi}% (${Number(mInfo.val_ev_bets).toLocaleString()} 注)`
+                          : (mktBase.samples || 0).toLocaleString()
+                    }</div>
                   </div>
                 </div>`
               : ""

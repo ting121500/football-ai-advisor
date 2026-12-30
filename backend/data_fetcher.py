@@ -15,6 +15,7 @@ import csv
 import gzip
 import io
 import json
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -1688,6 +1689,74 @@ class FootballDataHub:
             if matched_events:
                 await asyncio.gather(*[_fetch_summary(mid, slug, eid) for mid, slug, eid in matched_events], return_exceptions=True)
 
+            # Optional: if ODDS_API_KEY is configured, pull Pinnacle/Betfair/Bet365 sharp odds
+            odds_api_key = os.environ.get("ODDS_API_KEY", "").strip()
+            if odds_api_key:
+                try:
+                    r_oa = await client.get(
+                        "https://api.the-odds-api.com/v4/sports/soccer/odds/",
+                        params={
+                            "apiKey": odds_api_key,
+                            "regions": "eu,uk",
+                            "markets": "h2h",
+                            "oddsFormat": "decimal",
+                        },
+                        timeout=12.0,
+                    )
+                    if r_oa.status_code == 200 and isinstance(r_oa.json(), list):
+                        oa_events = r_oa.json()
+                        oa_pairs = [
+                            (ev, normalize_team_name(ev.get("home_team") or ""), normalize_team_name(ev.get("away_team") or ""))
+                            for ev in oa_events
+                        ]
+                        oa_h_names = [p[1] for p in oa_pairs if p[1]]
+                        oa_a_names = [p[2] for p in oa_pairs if p[2]]
+                        for m in matches:
+                            mid_s = str(m.get("id") or "")
+                            mh = (m.get("homeTeam") or {}).get("name_en") or ""
+                            ma = (m.get("awayTeam") or {}).get("name_en") or ""
+                            bh = best_team_match(mh, oa_h_names, min_score=0.74)
+                            ba = best_team_match(ma, oa_a_names, min_score=0.74)
+                            if not (bh and ba):
+                                continue
+                            ev_hit = next((p[0] for p in oa_pairs if p[1] == bh and p[2] == ba), None)
+                            if not ev_hit:
+                                continue
+                            sharp_rows = []
+                            for bk in (ev_hit.get("bookmakers") or []):
+                                b_title = bk.get("title") or bk.get("key") or "Sharp"
+                                h2h_m = next((mk for mk in (bk.get("markets") or []) if mk.get("key") == "h2h"), None)
+                                if not h2h_m:
+                                    continue
+                                h_o = d_o = a_o = None
+                                for oc in (h2h_m.get("outcomes") or []):
+                                    nm = (oc.get("name") or "").strip()
+                                    pr = _parse_float(oc.get("price"))
+                                    if not pr or pr <= 1.0:
+                                        continue
+                                    if nm.lower() == "draw":
+                                        d_o = pr
+                                    elif normalize_team_name(nm) == bh:
+                                        h_o = pr
+                                    elif normalize_team_name(nm) == ba:
+                                        a_o = pr
+                                if h_o and d_o and a_o:
+                                    inv = [1.0 / h_o, 1.0 / d_o, 1.0 / a_o]
+                                    s_inv = sum(inv)
+                                    sharp_rows.append({
+                                        "provider": b_title,
+                                        "H": round(h_o, 2), "D": round(d_o, 2), "A": round(a_o, 2),
+                                        "prob_H": round((inv[0] / s_inv) * 100.0, 1),
+                                        "prob_D": round((inv[1] / s_inv) * 100.0, 1),
+                                        "prob_A": round((inv[2] / s_inv) * 100.0, 1),
+                                    })
+                            if sharp_rows:
+                                cur_sum = self.espn_match_summaries.get(mid_s) or {"intl_odds": [], "lineups": None, "h2h": []}
+                                cur_sum["intl_odds"] = sharp_rows + (cur_sum.get("intl_odds") or [])
+                                self.espn_match_summaries[mid_s] = cur_sum
+                except Exception:
+                    pass
+
         try:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             cache_file.write_text(json.dumps(self.espn_match_summaries, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
@@ -1707,10 +1776,14 @@ def american_to_decimal(ml: Any) -> Optional[float]:
 
 
 def _parse_espn_summary(sd: Dict[str, Any]) -> Dict[str, Any]:
-    """Extract Bet 365 / DraftKings odds, starting lineups (when available), and H2H from ESPN summary."""
+    """Extract multi-provider sharp odds, starting lineups (when available), and H2H from ESPN summary."""
     intl_odds: List[Dict[str, Any]] = []
-    for o in (sd.get("odds") or [])[:3]:
+    seen_prov = set()
+    raw_odds_items = list(sd.get("odds") or []) + list(sd.get("pickcenter") or [])
+    for o in raw_odds_items:
         prov = (o.get("provider") or {}).get("name") or "International"
+        if prov in seen_prov:
+            continue
         h_ml = (o.get("homeTeamOdds") or {}).get("moneyLine")
         a_ml = (o.get("awayTeamOdds") or {}).get("moneyLine")
         d_ml = (o.get("drawOdds") or {}).get("moneyLine")
@@ -1733,6 +1806,7 @@ def _parse_espn_summary(sd: Dict[str, Any]) -> Dict[str, Any]:
                 entry["prob_D"] = round((inv[1] / s) * 100.0, 1)
                 entry["prob_A"] = round((inv[2] / s) * 100.0, 1)
             intl_odds.append(entry)
+            seen_prov.add(prov)
 
     # Starting lineups (populated ~60 min before kickoff)
     lineups: Dict[str, List[str]] = {"home": [], "away": []}

@@ -70,7 +70,11 @@ async def export_all() -> Dict[str, Any]:
         print("WARNING: 0 active live HKJC matches fetched; preserving existing snapshot if present.")
         return {"exported": False, "matches": 0, "error": res.get("error")}
 
-    odds_movements = odds_tracker.update_and_analyze(all_matches, now_ts=now)
+    odds_movements = odds_tracker.update_and_analyze(
+        all_matches, now_ts=now, intl_summaries=data_hub.espn_match_summaries
+    )
+    pre_tracker_summary = pred_tracker.build_summary()
+    drawdown_brake = bool(pre_tracker_summary.get("drawdown_brake_active"))
 
     league_counts: Dict[str, Dict[str, Any]] = {}
     for m in all_matches:
@@ -96,6 +100,7 @@ async def export_all() -> Dict[str, Any]:
 
     analyses: Dict[str, Dict[str, Any]] = {}
     top_pick_candidates: List[Dict[str, Any]] = []
+    steady_candidates: List[Dict[str, Any]] = []
     high_win_candidates: List[Dict[str, Any]] = []
     match_tiers: Dict[str, str] = {}
 
@@ -103,7 +108,9 @@ async def export_all() -> Dict[str, Any]:
         try:
             om = odds_movements.get(m["id"])
             mn = news_map.get(str(m["id"]))
-            an = predictor.analyze_match(m, odds_movement=om, match_news=mn)
+            an = predictor.analyze_match(
+                m, odds_movement=om, match_news=mn, drawdown_brake=drawdown_brake
+            )
             an_compact = dict(an)
             an_compact.pop("model_info", None)
             analyses[m["id"]] = an_compact
@@ -113,6 +120,37 @@ async def export_all() -> Dict[str, Any]:
             if m["id"] in upcoming_ids:
                 bp = an["summary"]["best_pick"]
                 hwp = an["summary"].get("high_win_pick")
+                stp = an["summary"].get("steady_pick")
+                if stp and an["data_coverage"]["level"] != "market_model" and an["consensus"]["stable"]:
+                    steady_candidates.append({
+                        "match_id": m["id"],
+                        "frontEndId": m["frontEndId"],
+                        "kickOffTime": m["kickOffTime"],
+                        "kickOffTs": m.get("kickOffTs"),
+                        "status": m.get("status"),
+                        "tournament": m["tournament"],
+                        "homeTeam": m["homeTeam"],
+                        "awayTeam": m["awayTeam"],
+                        "data_badge": an["data_coverage"]["badge"],
+                        "consensus": an["consensus"],
+                        "sniper_tier": st,
+                        "odds_movement": {
+                            "has_steam": bool(om and om["has_steam"]),
+                            "has_drift": bool(om and om["has_drift"]),
+                            "alerts": (om or {}).get("alerts", [])[:1],
+                        },
+                        "confidence_pct": an["summary"]["confidence_pct"],
+                        "confidence_stars": an["summary"]["confidence_stars"],
+                        "confidence_label": an["summary"]["confidence_label"],
+                        "all_factor": {
+                            "score": (an.get("all_factor_verdict") or {}).get("composite_score"),
+                            "pos": (an.get("all_factor_verdict") or {}).get("positive_count", 0),
+                            "risk": (an.get("all_factor_verdict") or {}).get("risk_count", 0),
+                            "action": (an.get("all_factor_verdict") or {}).get("action_label") or "",
+                        },
+                        "best_pick": stp,
+                        "top_reason": an["summary"]["reasons"][0] if an["summary"]["reasons"] else "",
+                    })
                 if hwp and an["data_coverage"]["level"] != "market_model" and an["consensus"]["stable"]:
                     high_win_candidates.append({
                         "match_id": m["id"],
@@ -151,6 +189,7 @@ async def export_all() -> Dict[str, Any]:
                     cons_bonus = 6.0 if an["consensus"]["stable"] else -12.0
                     steam_bonus = 4.0 if st.get("support_steam") else 0.0
                     sharp_bonus = 5.0 if st.get("sharp_confirmed") else 0.0
+                    sharp_lead_bonus = 9.0 if st.get("sharp_lead_steam") else 0.0
                     af_delta = float((an.get("all_factor_verdict") or {}).get("delta_total") or 0.0)
                     lu_data = an.get("lineups") or {}
                     lineup_confirmed = bool(lu_data.get("home") and lu_data.get("away"))
@@ -161,15 +200,16 @@ async def export_all() -> Dict[str, Any]:
                         if (lineup_confirmed or (lead_mins is not None and lead_mins <= 120.0))
                         else "EARLY_WATCH"
                     )
-                    # Profit-First ROI + Sharp Edge + All-Factor ranking
+                    # Profit-First ROI + Sharp Lead Steam + All-Factor ranking
                     rank_score = (
-                        max(min(bp["ev"], 14.0), -6.0) * 2.10
-                        + bp["prob"] * 0.55
+                        max(min(bp["ev"], 15.0), -6.0) * 2.35
+                        + bp["prob"] * 0.35
                         + cov_bonus
                         + cons_bonus
                         + tier_bonus
                         + steam_bonus
                         + sharp_bonus
+                        + sharp_lead_bonus
                         + af_delta * 0.65
                     )
                     top_pick_candidates.append({
@@ -185,6 +225,8 @@ async def export_all() -> Dict[str, Any]:
                         "data_badge": an["data_coverage"]["badge"],
                         "consensus": an["consensus"],
                         "sniper_tier": st,
+                        "value_profile": st.get("value_profile") or "CORE_VALUE",
+                        "sharp_lead_steam": bool(st.get("sharp_lead_steam")),
                         "suggested_units": an["summary"].get("suggested_units", 0.0),
                         "lineup_confirmed": lineup_confirmed,
                         "lock_status": lock_status,
@@ -211,6 +253,7 @@ async def export_all() -> Dict[str, Any]:
             continue
 
     top_pick_candidates.sort(key=lambda x: x["rank_score"], reverse=True)
+    steady_candidates.sort(key=lambda x: (x["best_pick"]["ev"] * 1.8 + x["best_pick"]["prob"] * 0.6), reverse=True)
     high_win_candidates.sort(key=lambda x: (x["best_pick"]["prob"], x["best_pick"]["ev"]), reverse=True)
     # Strict Mode C (寧缺勿濫): only export qualified S/A picks; 0 picks if none meet calibrated bar
     qualified_picks = [x for x in top_pick_candidates if x["sniper_tier"]["tier"] != "NO_BET"]
@@ -273,7 +316,10 @@ async def export_all() -> Dict[str, Any]:
         "top_picks": {
             "count": len(export_picks),
             "total_scanned": len(upcoming),
+            "drawdown_brake_active": drawdown_brake,
             "picks": export_picks,
+            "steady_count": min(12, len(steady_candidates)),
+            "steady_picks": steady_candidates[:12],
             "high_win_count": min(12, len(high_win_candidates)),
             "high_win_picks": high_win_candidates[:12],
         },

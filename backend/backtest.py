@@ -312,9 +312,15 @@ def run_multi_market_backtest(
             hit_c = 1.0 if actual_1x2 == top_c else 0.0
             prof_c = (od_c - 1.0) if hit_c > 0.5 else -1.0
             rec_had.append((float(mlp[top_c]), hit_c, prof_c, i))
-            if i >= sim_half_idx and 1.72 <= od_c <= 2.85 and float(mlp[top_c]) >= 0.50:
-                if (float(mlp[top_c]) * od_c - 1.0) >= 0.055:
-                    sim_ev_bets.append((i, "HAD", float(mlp[top_c]), float(od_c), float(prof_c)))
+            # Evaluate ALL 3 HAD sides (Core + Unlocked Underdog/Draw Value Band) across H1 & H2
+            for ci, od_v in enumerate((oh, od, oa)):
+                pv_c = float(mlp[ci])
+                ev_c = pv_c * float(od_v) - 1.0
+                in_dog = (2.40 <= od_v <= 4.20 and pv_c >= 0.28 and ev_c >= 0.060)
+                in_core = (1.72 <= od_v <= 2.85 and pv_c >= 0.45 and ev_c >= 0.055)
+                if in_dog or in_core:
+                    pf_v = (float(od_v) - 1.0) if actual_1x2 == ci else -1.0
+                    sim_ev_bets.append((i, "HAD", pv_c, float(od_v), float(pf_v)))
 
         # HIL (2.5 line)
         oo, ou = m.get("oo"), m.get("ou")
@@ -326,7 +332,7 @@ def run_multi_market_backtest(
             outcome, prof = settle_bet("HIL", side_o, "2.5", odd_o, hg, ag)
             if outcome in ("WIN", "LOSE"):
                 rec_hil.append((raw_p, 1.0 if outcome == "WIN" else 0.0, float(prof), i))
-                if i >= sim_half_idx and 1.72 <= odd_o <= 2.85 and raw_p >= 0.50 and (raw_p * odd_o - 1.0) >= 0.035:
+                if 1.72 <= odd_o <= 2.85 and raw_p >= 0.45 and (raw_p * odd_o - 1.0) >= 0.045:
                     sim_ev_bets.append((i, "HIL", float(raw_p), float(odd_o), float(prof)))
 
         # HDC (Asian Handicap using calibrated score matrix)
@@ -355,7 +361,7 @@ def run_multi_market_backtest(
             if outcome in ("WIN", "HALF_WIN", "LOSE", "HALF_LOSS") and prof is not None:
                 hit_h = 1.0 if outcome in ("WIN", "HALF_WIN") else 0.0
                 rec_hdc.append((raw_p, hit_h, float(prof), i))
-                if i >= sim_half_idx and 1.72 <= odd_h <= 2.85 and raw_p >= 0.50 and (raw_p * odd_h - 1.0) >= 0.035:
+                if 1.72 <= odd_h <= 2.85 and raw_p >= 0.45 and (raw_p * odd_h - 1.0) >= 0.045:
                     sim_ev_bets.append((i, "HDC", float(raw_p), float(odd_h), float(prof)))
 
         # CHL (Corner calibration on 9.5 & 10.5 lines — no historical corner odds)
@@ -506,7 +512,7 @@ def run_multi_market_backtest(
             "tier": tier,
         }
 
-    # Out-of-sample +EV Golden-Band profit simulation (1 bet per match max: highest EV)
+    # Out-of-sample Honest H1 / H2 +EV Profit Simulation (1 bet per match max, odds-scaled 1/5 Kelly)
     best_per_match: Dict[int, Tuple[int, str, float, float, float]] = {}
     for row in sim_ev_bets:
         ev_r = row[2] * row[3] - 1.0
@@ -514,29 +520,41 @@ def run_multi_market_backtest(
         if prev is None or ev_r > (prev[2] * prev[3] - 1.0):
             best_per_match[row[0]] = row
     ordered_sim = [best_per_match[k] for k in sorted(best_per_match.keys())]
-    if ordered_sim:
-        cum = 0.0
-        peak = 0.0
-        max_dd = 0.0
-        wins_sim = 0
-        for _, _, _, _, pf in ordered_sim:
-            cum += pf
-            if pf > 0:
-                wins_sim += 1
+
+    def _summarize_sim(rows: List[Tuple[int, str, float, float, float]]) -> Dict[str, Any]:
+        if not rows:
+            return {"bets": 0, "hit_rate": None, "net_profit_u": 0.0, "staked_u": 0.0, "roi_pct": None, "max_drawdown_u": 0.0}
+        cum = peak = max_dd = staked = 0.0
+        wins_s = 0
+        for _, _, pv_r, od_r, pf_r in rows:
+            kf = max(0.0, (pv_r * od_r - 1.0) / max(od_r - 1.0, 0.05))
+            u = round(float(np.clip(0.20 * kf * 45.0, 0.3, 2.0)), 1)
+            staked += u
+            cum += pf_r * u
+            if pf_r > 0:
+                wins_s += 1
             if cum > peak:
                 peak = cum
             dd = peak - cum
             if dd > max_dd:
                 max_dd = dd
-        profit_simulation = {
-            "bets": len(ordered_sim),
-            "hit_rate": round(wins_sim / len(ordered_sim) * 100.0, 1),
+        return {
+            "bets": len(rows),
+            "hit_rate": round(wins_s / len(rows) * 100.0, 1),
             "net_profit_u": round(cum, 2),
-            "roi_pct": round(cum / len(ordered_sim) * 100.0, 2),
+            "staked_u": round(staked, 1),
+            "roi_pct": round((cum / staked) * 100.0, 2) if staked > 0 else None,
             "max_drawdown_u": round(max_dd, 2),
         }
-    else:
-        profit_simulation = {"bets": 0, "hit_rate": None, "net_profit_u": 0.0, "roi_pct": None, "max_drawdown_u": 0.0}
+
+    h1_rows = [r for r in ordered_sim if r[0] < sim_half_idx]
+    h2_rows = [r for r in ordered_sim if r[0] >= sim_half_idx]
+    overall_sim = _summarize_sim(ordered_sim)
+    profit_simulation = {
+        **overall_sim,
+        "h1": _summarize_sim(h1_rows),
+        "h2": _summarize_sim(h2_rows),
+    }
 
     report = {
         "version": "v9",

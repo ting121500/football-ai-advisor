@@ -91,10 +91,35 @@ class OddsMovementTracker:
             snap["HIL"] = {"line": hil["condition"], "H": hil["H"], "L": hil["L"]}
         return snap
 
+    @staticmethod
+    def _extract_intl_probs(intl_summary: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:
+        if not intl_summary:
+            return None
+        items = [
+            it for it in (intl_summary.get("intl_odds") or [])
+            if it.get("prob_H") and it.get("prob_D") and it.get("prob_A")
+        ]
+        if not items:
+            return None
+        hs = sorted(float(it["prob_H"]) for it in items)
+        ds = sorted(float(it["prob_D"]) for it in items)
+        as_ = sorted(float(it["prob_A"]) for it in items)
+        mid = len(items) // 2
+        ph, pd, pa = hs[mid], ds[mid], as_[mid]
+        tot = max(ph + pd + pa, 1e-6)
+        return {
+            "H": round(ph / tot * 100.0, 2),
+            "D": round(pd / tot * 100.0, 2),
+            "A": round(pa / tot * 100.0, 2),
+        }
+
     def update_and_analyze(
-        self, matches: List[Dict[str, Any]], now_ts: Optional[float] = None
+        self,
+        matches: List[Dict[str, Any]],
+        now_ts: Optional[float] = None,
+        intl_summaries: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Dict[str, Any]]:
-        """Update opening/current odds for active matches, prune stale >24h old, return movement report per match_id."""
+        """Update opening/current HKJC & external sharp odds, detect Sharp Lead Steam, return movement per match_id."""
         now = time.time() if now_ts is None else now_ts
         movements: Dict[str, Dict[str, Any]] = {}
 
@@ -105,6 +130,7 @@ class OddsMovementTracker:
             snap = self._extract_snapshot(m)
             if not snap:
                 continue
+            intl_p = self._extract_intl_probs((intl_summaries or {}).get(mid))
             ko_ts = m.get("kickOffTs") or parse_kickoff_ts(m.get("kickOffTime"))
             rec = self.records.get(mid)
             if rec is None:
@@ -115,6 +141,8 @@ class OddsMovementTracker:
                     "last_seen": round(now, 1),
                     "opening": snap,
                     "current": snap,
+                    "intl_opening": intl_p,
+                    "intl_current": intl_p,
                     "updates": 1,
                 }
                 self.records[mid] = rec
@@ -126,6 +154,10 @@ class OddsMovementTracker:
                 if rec.get("current") != snap:
                     rec["current"] = snap
                     rec["updates"] = int(rec.get("updates", 1)) + 1
+                if intl_p:
+                    if not rec.get("intl_opening"):
+                        rec["intl_opening"] = intl_p
+                    rec["intl_current"] = intl_p
 
             movements[mid] = self._compute_movement(rec, m)
 
@@ -214,15 +246,42 @@ class OddsMovementTracker:
                         "delta_prob_pct": abs(hil_delta_over),
                     })
 
+        # Detect External Sharp Lead Steam (international bookmaker steamed >= +3% while HKJC hasn't moved)
+        intl_delta = {"H": 0.0, "D": 0.0, "A": 0.0}
+        sharp_lead_steam = False
+        sharp_lead_side: Optional[str] = None
+        sharp_lead_delta_pct = 0.0
+        iop = rec.get("intl_opening")
+        icu = rec.get("intl_current")
+        if iop and icu:
+            for code, label in (("H", f"主勝({home_ch})"), ("D", "和局"), ("A", f"客勝({away_ch})")):
+                id_pct = round(float(icu.get(code, 0.0)) - float(iop.get(code, 0.0)), 2)
+                intl_delta[code] = id_pct
+                if id_pct >= 3.0 and had_delta.get(code, 0.0) < 1.0 and id_pct > sharp_lead_delta_pct:
+                    sharp_lead_steam = True
+                    sharp_lead_side = code
+                    sharp_lead_delta_pct = id_pct
+                    alerts.insert(0, {
+                        "type": "sharp_lead_steam",
+                        "market": "HAD",
+                        "side": code,
+                        "text": f"外圍領先急跌水（馬會慢盤）：{label} 外圍勝率 +{id_pct:.1f}%，馬會尚未跟水",
+                        "delta_prob_pct": id_pct,
+                    })
+
         return {
             "tracked_since": rec.get("first_seen"),
             "updates": rec.get("updates", 1),
             "had_delta_pct": had_delta,
             "had_changes": had_changes,
+            "intl_delta_pct": intl_delta,
             "hil_delta_over_pct": hil_delta_over,
             "steam_side": steam_side,
             "steam_delta_pct": round(steam_delta_pct, 2),
-            "has_steam": any(a["type"] == "steam" for a in alerts),
+            "sharp_lead_steam": sharp_lead_steam,
+            "sharp_lead_side": sharp_lead_side,
+            "sharp_lead_delta_pct": round(sharp_lead_delta_pct, 2),
+            "has_steam": any(a["type"] in ("steam", "sharp_lead_steam") for a in alerts),
             "has_drift": any(a["type"] == "drift" for a in alerts),
             "alerts": alerts,
         }
@@ -387,7 +446,7 @@ class PredictionTracker:
 
             stake_u = float(bp.get("suggested_units") or 1.0)
             day_key = str(p.get("kickOffTime") or "")[:10]
-            if day_key and (daily_units.get(day_key, 0.0) + stake_u) > 6.0:
+            if day_key and (daily_units.get(day_key, 0.0) + stake_u) > 5.0:
                 continue
 
             self.entries.append({
@@ -552,6 +611,8 @@ class PredictionTracker:
             market_stats.append(st)
 
         recent_form = [e.get("outcome") for e in settled[-10:]]
+        recent_10_profit_u = round(sum(float(e.get("profit") or 0.0) for e in settled[-10:]), 2)
+        drawdown_brake_active = bool(len(settled) >= 5 and recent_10_profit_u <= -4.0)
 
         # CLV (Closing Line Value) summary across tracked entries with observed closing odds
         clv_vals = [float(e["clv_pct"]) for e in self.entries if e.get("clv_pct") is not None]
@@ -622,6 +683,8 @@ class PredictionTracker:
             "clv_samples": len(clv_vals),
             "equity_curve": equity_curve,
             "recent_10_outcomes": recent_form,
+            "recent_10_profit_u": recent_10_profit_u,
+            "drawdown_brake_active": drawdown_brake_active,
             "by_market": market_stats,
             "records": recent_records,
         }
