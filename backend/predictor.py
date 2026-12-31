@@ -99,7 +99,7 @@ DERBY_PAIRS = {
 CUP_KEYWORDS = (
     "cup", "trophy", "copa", "coppa", "pokal", "coupe", "shield", "super cup",
     "champions league", "europa", "conference league", "afc", "libertadores",
-    "盃", "冠軍聯賽", "歐霸", "歐協", "亞冠", "社區盾",
+    "盃", "歐聯", "歐洲冠軍聯賽", "歐霸", "歐協", "亞冠", "社區盾",
 )
 
 
