@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
-from .data_fetcher import data_hub, is_match_ended, is_match_started
+from .data_fetcher import data_hub, is_match_ended, is_match_started, normalize_team_name
 from .news_intel import news_engine
 from .predictor import FootballPredictorEngine
 from .tracker import OddsMovementTracker, PredictionTracker
@@ -101,6 +101,31 @@ async def export_all() -> Dict[str, Any]:
     ]
     upcoming_ids = {m["id"] for m in upcoming}
 
+    # Build Forward Look-Ahead Schedule map across all active HKJC fixtures (detects <= 4-day midweek rotation trap)
+    team_ko_list: Dict[str, List[float]] = {}
+    for m in all_matches:
+        ko_t = m.get("kickOffTs")
+        if not ko_t:
+            continue
+        hn = normalize_team_name((m.get("homeTeam") or {}).get("name_en") or "")
+        an = normalize_team_name((m.get("awayTeam") or {}).get("name_en") or "")
+        if hn:
+            team_ko_list.setdefault(hn, []).append(float(ko_t))
+        if an:
+            team_ko_list.setdefault(an, []).append(float(ko_t))
+    for k_t in team_ko_list:
+        team_ko_list[k_t].sort()
+
+    def _next_match_hours(team_en: str, cur_ko: Optional[float]) -> Optional[float]:
+        if not cur_ko:
+            return None
+        tn = normalize_team_name(team_en or "")
+        for ts_v in team_ko_list.get(tn, []):
+            diff_h = (ts_v - float(cur_ko)) / 3600.0
+            if 18.0 <= diff_h <= 168.0:
+                return round(diff_h, 1)
+        return None
+
     analyses: Dict[str, Dict[str, Any]] = {}
     top_pick_candidates: List[Dict[str, Any]] = []
     steady_candidates: List[Dict[str, Any]] = []
@@ -111,8 +136,13 @@ async def export_all() -> Dict[str, Any]:
         try:
             om = odds_movements.get(m["id"])
             mn = news_map.get(str(m["id"]))
+            fwd_sched = {
+                "home_next_hours": _next_match_hours((m.get("homeTeam") or {}).get("name_en") or "", m.get("kickOffTs")),
+                "away_next_hours": _next_match_hours((m.get("awayTeam") or {}).get("name_en") or "", m.get("kickOffTs")),
+            }
             an = predictor.analyze_match(
-                m, odds_movement=om, match_news=mn, drawdown_brake=drawdown_brake
+                m, odds_movement=om, match_news=mn, drawdown_brake=drawdown_brake,
+                forward_schedule=fwd_sched,
             )
             an_compact = dict(an)
             an_compact.pop("model_info", None)

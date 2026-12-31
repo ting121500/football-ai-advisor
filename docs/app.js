@@ -9,6 +9,35 @@ const ENDED_STATUS_TOKENS = [
 ];
 
 const THEME_STORAGE_KEY = "advisor_theme";
+const BANKROLL_STORAGE_KEY = "advisor_bankroll_hkd";
+
+function loadSavedBankroll() {
+  try {
+    const raw = Number(localStorage.getItem(BANKROLL_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= 500 && raw <= 10000000) return Math.round(raw);
+  } catch {
+    // ignore storage errors
+  }
+  return 10000;
+}
+
+function fmtStakeHkd(units) {
+  const u = Number(units || 0);
+  if (!(u > 0) || !(state.bankroll > 0)) return "";
+  const amt = Math.max(10, Math.round((state.bankroll * 0.01 * u) / 10) * 10);
+  return `HK$${amt.toLocaleString()}`;
+}
+
+function fmtLockCountdown(p, nowMs) {
+  if (p.lock_status === "LOCKED_FINAL") {
+    return p.lineup_confirmed ? "已確認正選" : "臨場已鎖定";
+  }
+  const koMs = p.kickOffTs ? Number(p.kickOffTs) * 1000 : Date.parse(p.kickOffTime || "");
+  if (!Number.isFinite(koMs)) return "早盤觀察中";
+  const hrsToLock = (koMs - nowMs) / 3600000 - 2;
+  if (hrsToLock <= 1) return "即將臨場鎖盤";
+  return `約 ${Math.round(hrsToLock)} 小時後鎖盤`;
+}
 
 const state = {
   matches: [],
@@ -17,7 +46,8 @@ const state = {
   searchQuery: "",
   selectedMatchId: null,
   activeView: "top_picks",
-  picksTab: "mode_c", // "mode_c" | "high_win"
+  picksTab: "mode_c", // "mode_c" | "steady" | "high_win"
+  bankroll: loadSavedBankroll(),
   topPicks: [],
   staticSnapshot: null,
   lastLoadedMs: 0,
@@ -455,8 +485,8 @@ async function showTopPicks() {
               }
               ${state.picksTab === "mode_c" && p.sharp_lead_steam ? `<span class="tag tag-seal">外圍領先跌水</span>` : ""}
               ${state.picksTab === "mode_c" && p.value_profile === "UNDERDOG_VALUE" ? `<span class="tag tag-amber">冷門價值盤</span>` : ""}
-              ${state.picksTab === "mode_c" && p.suggested_units > 0 ? `<span class="tag mono">1/5 Kelly ${Number(p.suggested_units).toFixed(1)}u</span>` : ""}
-              ${p.lock_status === "LOCKED_FINAL" ? `<span class="tag tag-accent">${p.lineup_confirmed ? "已確認正選" : "臨場已鎖定"}</span>` : (p.lock_status === "EARLY_WATCH" ? `<span class="tag">早盤觀察中</span>` : "")}
+              ${state.picksTab === "mode_c" && p.suggested_units > 0 ? `<span class="tag mono">1/5 Kelly ${Number(p.suggested_units).toFixed(1)}u (${fmtStakeHkd(p.suggested_units)})</span>` : ""}
+              ${p.lock_status === "LOCKED_FINAL" ? `<span class="tag tag-accent">${p.lineup_confirmed ? "已確認正選" : "臨場已鎖定"}</span>` : (p.lock_status === "EARLY_WATCH" ? `<span class="tag">${fmtLockCountdown(p, nowMs)}</span>` : "")}
               ${p.sharp_edge_pct !== null && p.sharp_edge_pct !== undefined && Number(p.sharp_edge_pct) >= 1.0 ? `<span class="tag tag-seal mono">銳盤錯價 +${Number(p.sharp_edge_pct).toFixed(1)}%</span>` : ""}
               ${p.all_factor && p.all_factor.score !== null && p.all_factor.score !== undefined ? `<span class="tag tag-seal mono">綜合 ${p.all_factor.score}</span>` : ""}
               ${p.sniper_tier?.news_risk ? `<span class="quiet-flag is-danger"><span class="status-dot is-danger" aria-hidden="true"></span>新聞警號</span>` : ""}
@@ -509,6 +539,7 @@ async function showTopPicks() {
               freshSteady.length ? "switchSteadyBtn" : "gotoMatchesBtn"
             );
 
+    const dailyCapHkd = fmtStakeHkd(5.0);
     els.contentPane.innerHTML = `
       <div class="section-head">
         <div>
@@ -521,8 +552,24 @@ async function showTopPicks() {
           <button class="nav-tab ${state.picksTab === "high_win" ? "is-active" : ""}" id="tabHighWin" type="button" role="tab" aria-selected="${state.picksTab === "high_win"}">高勝率 >= 65% (${freshHighWin.length})</button>
         </div>
       </div>
+      <div class="bankroll-bar">
+        <div class="bankroll-field">
+          <label class="bankroll-label" for="bankrollInput">個人總本金 (HK$)</label>
+          <input class="bankroll-input mono" id="bankrollInput" type="number" min="500" max="10000000" step="500" value="${state.bankroll}" inputmode="numeric" />
+        </div>
+        <span class="bankroll-note">1.0u = 本金 1% (${fmtStakeHkd(1.0)}) · 單日風險上限 5.0u (${dailyCapHkd}) · 只存於本機瀏覽器</span>
+      </div>
       ${activeList.length ? `<div class="picks-grid">${renderPickCards(activeList)}</div>` : emptyBlock}
     `;
+
+    document.getElementById("bankrollInput")?.addEventListener("change", (ev) => {
+      const val = Math.round(Number(ev.target.value));
+      if (Number.isFinite(val) && val >= 500 && val <= 10000000) {
+        state.bankroll = val;
+        try { localStorage.setItem(BANKROLL_STORAGE_KEY, String(val)); } catch {}
+        showTopPicks();
+      }
+    });
 
     document.getElementById("tabModeC")?.addEventListener("click", () => {
       state.picksTab = "mode_c";
@@ -1621,7 +1668,7 @@ function renderMatchAnalysis(d) {
           <div class="verdict-tags">
             <span class="mono">${esc(s.confidence_label)} · 信心 ${s.confidence_pct}%</span>
             ${bp ? `<span class="mono">校準勝率 <strong>${fmtPct(bp.prob)}</strong> · EV ${fmtEv(bp.ev)}</span>` : ""}
-            ${s.suggested_units > 0 && st.tier !== "NO_BET" ? `<span class="tag tag-seal mono">1/4 Kelly 建議 ${Number(s.suggested_units).toFixed(1)} 單位</span>` : ""}
+            ${s.suggested_units > 0 && st.tier !== "NO_BET" ? `<span class="tag tag-seal mono">1/5 Kelly ${Number(s.suggested_units).toFixed(1)}u (${fmtStakeHkd(s.suggested_units)})</span>` : ""}
           </div>
         </div>
         ${

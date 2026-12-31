@@ -1589,7 +1589,7 @@ class FootballDataHub:
         Fetch live ESPN match summaries (Bet 365 / DraftKings odds, starting lineups when published,
         and season-series H2H) for active HKJC matches whose league is tracked on ESPN.
         """
-        cache_file = CACHE_DIR / "espn_summaries_v8.json"
+        cache_file = CACHE_DIR / "espn_summaries_v9.json"
         now = time.time()
         if cache_file.exists():
             try:
@@ -2056,6 +2056,26 @@ def _parse_espn_summary(sd: Dict[str, Any]) -> Dict[str, Any]:
         "country": (addr.get("country") or "").strip() or None,
     } if (ven_raw.get("fullName") or addr.get("city")) else None
 
+    # Match-specific ESPN official news articles (key source for soccer team news & injuries)
+    match_news: List[Dict[str, Any]] = []
+    raw_news_obj = sd.get("news")
+    raw_articles = (raw_news_obj.get("articles") if isinstance(raw_news_obj, dict) else raw_news_obj) or []
+    for art in raw_articles[:5]:
+        hl = (art.get("headline") or art.get("title") or "").strip()
+        desc = (art.get("description") or "").strip()
+        link = ((art.get("links") or {}).get("web") or {}).get("href") or ""
+        pub_raw = str(art.get("published") or "")
+        pub = f"{pub_raw[5:7]}/{pub_raw[8:10]} {pub_raw[11:16]}" if len(pub_raw) >= 16 else ""
+        if hl:
+            match_news.append({
+                "title": hl,
+                "desc": desc,
+                "source": "ESPN",
+                "published": pub,
+                "url": link,
+                "slug": None,
+            })
+
     return {
         "intl_odds": intl_odds,
         "lineups": lineups if (lineups["home"] or lineups["away"]) else None,
@@ -2063,6 +2083,7 @@ def _parse_espn_summary(sd: Dict[str, Any]) -> Dict[str, Any]:
         "leaders": leaders if (leaders["home"] or leaders["away"]) else None,
         "official": official,
         "venue": venue,
+        "match_news": match_news,
         "h2h": h2h,
     }
 

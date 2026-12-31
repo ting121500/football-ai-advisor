@@ -65,6 +65,59 @@ HFT_LABELS_CH = {
     "A:H": "客主", "A:D": "客和", "A:A": "客客",
 }
 
+DERBY_PAIRS = {
+    frozenset(("arsenal", "tottenham")),
+    frozenset(("arsenal", "tottenham hotspur")),
+    frozenset(("arsenal", "chelsea")),
+    frozenset(("manchester united", "manchester city")),
+    frozenset(("manchester united", "liverpool")),
+    frozenset(("liverpool", "everton")),
+    frozenset(("celtic", "rangers")),
+    frozenset(("heart of midlothian", "hibernian")),
+    frozenset(("milan", "inter milan")),
+    frozenset(("roma", "lazio")),
+    frozenset(("juventus", "torino")),
+    frozenset(("juventus", "inter milan")),
+    frozenset(("real madrid", "barcelona")),
+    frozenset(("real madrid", "atletico madrid")),
+    frozenset(("sevilla", "real betis")),
+    frozenset(("athletic bilbao", "real sociedad")),
+    frozenset(("borussia dortmund", "schalke 04")),
+    frozenset(("borussia dortmund", "bayern munich")),
+    frozenset(("paris saint germain", "marseille")),
+    frozenset(("sl benfica", "sporting cp")),
+    frozenset(("sl benfica", "fc porto")),
+    frozenset(("galatasaray", "fenerbahce")),
+    frozenset(("galatasaray", "besiktas")),
+    frozenset(("ajax", "feyenoord")),
+    frozenset(("sydney", "western sydney wanderers")),
+    frozenset(("melbourne victory", "melbourne city")),
+    frozenset(("newcastle united", "sunderland")),
+    frozenset(("aston villa", "birmingham city")),
+}
+
+CUP_KEYWORDS = (
+    "cup", "trophy", "copa", "coppa", "pokal", "coupe", "shield", "super cup",
+    "champions league", "europa", "conference league", "afc", "libertadores",
+    "盃", "冠軍聯賽", "歐霸", "歐協", "亞冠", "社區盾",
+)
+
+
+def _detect_match_nature(home_en: str, away_en: str, tourn_ch: str, tourn_en: str) -> Dict[str, Any]:
+    hn = normalize_team_name(home_en or "")
+    an = normalize_team_name(away_en or "")
+    is_derby = frozenset((hn, an)) in DERBY_PAIRS
+    t_comb = f"{tourn_ch or ''} {tourn_en or ''}".lower()
+    is_cup = any(k in t_comb for k in CUP_KEYWORDS)
+    label = "同城打吡大戰" if is_derby else ("盃賽 / 洲際淘汰戰" if is_cup else "常規聯賽")
+    return {
+        "is_derby": is_derby,
+        "is_cup": is_cup,
+        "label": label,
+        "draw_nudge": 0.020 if is_derby else (0.015 if is_cup else 0.0),
+        "spread_damp": 0.08 if (is_derby or is_cup) else 0.0,
+    }
+
 # Explicit high-signal interaction feature index pairs on the 42-dim feature vector
 # (indices mapped cleanly inside TeamRatingState.build_features)
 INTERACTION_PAIRS = [
@@ -2234,6 +2287,7 @@ class FootballPredictorEngine:
         odds_movement: Optional[Dict[str, Any]] = None,
         match_news: Optional[Dict[str, Any]] = None,
         drawdown_brake: bool = False,
+        forward_schedule: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not self._ready:
             self.train_or_load()
@@ -2578,9 +2632,14 @@ class FootballPredictorEngine:
         blend_la = max(0.35, blend_la * tactical_matchup["goal_mult_a"])
         final_o25 = float(np.clip(final_o25 + tactical_matchup["o25_nudge"], 0.10, 0.90))
 
-        # Pre-Match Real-World Context Layer: Official Injuries/Key Scorer Absence + Referee + Weather
+        # Pre-Match Real-World Context Layer: Official Injuries/Key Scorer Absence + Referee + Weather + Derby/Cup
         match_wx = self.hub.match_weather.get(str(match.get("id") or ""))
         prematch_ctx = self._evaluate_prematch_context(espn_sum, match_wx, home_ch, away_ch)
+        tourn_ch_nm = (match.get("tournament") or {}).get("name_ch") or ""
+        tourn_en_nm = (match.get("tournament") or {}).get("name_en") or ""
+        match_nature = _detect_match_nature(home_en, away_en, tourn_ch_nm, tourn_en_nm)
+        prematch_ctx["match_nature"] = match_nature
+        prematch_ctx["forward_schedule"] = forward_schedule
 
         # Bounded Bayesian Pre-Match News Nudge (coordinated with prematch_ctx to prevent double-counting)
         news_impact_summary = ""
@@ -2623,12 +2682,19 @@ class FootballPredictorEngine:
         eff_a_mult = min(prematch_ctx["goal_mult_a"], news_a_mult) if news_a_mult < 1.0 else prematch_ctx["goal_mult_a"] * news_a_mult
         blend_lh = max(0.30, blend_lh * eff_h_mult)
         blend_la = max(0.30, blend_la * eff_a_mult)
+        # Derby / Cup spread dampening (tighter defensive margins & slightly elevated 90-min draw probability)
+        if match_nature["spread_damp"] > 0.0:
+            avg_l = 0.5 * (blend_lh + blend_la)
+            damp = match_nature["spread_damp"]
+            blend_lh = max(0.30, blend_lh * (1.0 - damp) + avg_l * damp)
+            blend_la = max(0.30, blend_la * (1.0 - damp) + avg_l * damp)
         final_o25 = float(np.clip(final_o25 + prematch_ctx["o25_nudge"], 0.10, 0.90))
         tot_prob_h_nudge = float(np.clip(prematch_ctx["prob_h_nudge"] + news_prob_nudge, -0.035, 0.035))
-        if abs(tot_prob_h_nudge) > 1e-4 or abs(prematch_ctx["draw_nudge"]) > 1e-4:
+        tot_draw_nudge = float(prematch_ctx["draw_nudge"] + match_nature["draw_nudge"])
+        if abs(tot_prob_h_nudge) > 1e-4 or abs(tot_draw_nudge) > 1e-4:
             final_h = max(0.02, final_h + tot_prob_h_nudge)
             final_a = max(0.02, final_a - tot_prob_h_nudge)
-            final_d = max(0.03, final_d + prematch_ctx["draw_nudge"])
+            final_d = max(0.03, final_d + tot_draw_nudge)
             s_ctx = max(final_h + final_d + final_a, 1e-6)
             final_h, final_d, final_a = final_h / s_ctx, final_d / s_ctx, final_a / s_ctx
 
@@ -2757,10 +2823,8 @@ class FootballPredictorEngine:
                 p_fc_over = devig_odds([main_fch["H"], main_fch["L"]])[0]
                 mkt_ht_corn_mu = infer_corner_mean_from_line(sum(fc_vals) / len(fc_vals), p_fc_over)
         stat_ht_corn_mu = exp_corners * 0.465 * tactical_matchup["ht_corn_mult"]
-        if mkt_ht_corn_mu is not None and stat_corn_mu is not None:
-            exp_ht_corners = 0.50 * stat_ht_corn_mu + 0.50 * mkt_ht_corn_mu
-        elif mkt_ht_corn_mu is not None:
-            exp_ht_corners = 0.35 * stat_ht_corn_mu + 0.65 * mkt_ht_corn_mu
+        if mkt_ht_corn_mu is not None:
+            exp_ht_corners = 0.25 * stat_ht_corn_mu + 0.75 * mkt_ht_corn_mu
         else:
             exp_ht_corners = stat_ht_corn_mu
         exp_ht_corners = round(float(np.clip(exp_ht_corners, 2.8, 7.8)), 2)
@@ -2943,8 +3007,7 @@ class FootballPredictorEngine:
                     "fair_odds": round(1.0 / max(cal_eff, 0.01), 2), "ev": round(cal_ev, 1),
                 }
                 fch_analysis.append(item)
-                if ln.get("main") and stat_corn_mu is not None and abs(cal_ev) < 22:
-                    candidates.append(item)
+                # Keep FCH on match detail tab for reference only (unbacktested market excluded from Top Picks)
 
         hft_probs = compute_hft_matrix(exp_home_goals, exp_away_goals, ht_probs, (final_h, final_d, final_a))
         hft_odds_map = {x["code"]: x["odds"] for x in (odds.get("HFT") or [])}
@@ -3002,7 +3065,7 @@ class FootballPredictorEngine:
 
         def _is_core_value(c: Dict[str, Any]) -> bool:
             return (
-                c["market"] in ("HAD", "HDC", "HIL", "FHL", "FCH")
+                c["market"] in ("HAD", "HDC", "HIL", "FHL")
                 and 1.72 <= c["odds"] <= 2.85
                 and c["ev"] >= 3.5
                 and c["prob"] >= 45.0
@@ -3037,6 +3100,9 @@ class FootballPredictorEngine:
                 home_profile=home_profile, away_profile=away_profile,
                 h2h_list=h2h_list, league_code=fd_lg_for_gate,
                 tactical_matchup=tactical_matchup,
+                prematch_ctx=prematch_ctx,
+                match_nature=match_nature,
+                forward_schedule=forward_schedule,
             )
             scored_practical.append((_base_score(c) + af_eval["delta_total"], c, af_eval))
 
@@ -3055,10 +3121,10 @@ class FootballPredictorEngine:
         ):
             switched_from = raw_best.get("selection")
 
-        # Dedicated Steady Mid-Odds pick (1.72-2.60, prob >= 50%, EV >= 2.0%) for Tab 2
+        # Dedicated Steady Mid-Odds pick (1.72-2.60, prob >= 50%, EV >= 2.0%, backtested markets only) for Tab 2
         steady_pool = [
             c for c in candidates
-            if c["market"] in ("HAD", "HDC", "HIL", "FHL", "FCH")
+            if c["market"] in ("HAD", "HDC", "HIL", "FHL")
             and 1.72 <= c["odds"] <= 2.60
             and c["prob"] >= 50.0
             and c["ev"] >= 2.0
@@ -3502,7 +3568,7 @@ class FootballPredictorEngine:
         odds_v = float(best_pick.get("odds") or 0.0)
         ev = float(best_pick.get("ev") or -99.0)
         mk = best_pick.get("market") or ""
-        mk_allowed = mk in ("HAD", "HDC", "HIL", "FHL", "FCH")
+        mk_allowed = mk in ("HAD", "HDC", "HIL", "FHL")
         lg_skill = (self.backtest_report.get("league_skill") or {}).get(league_code or "") or {}
         lg_tier = lg_skill.get("tier") or "B"
         tot_models = int(consensus.get("total") or 6)
@@ -3910,8 +3976,11 @@ class FootballPredictorEngine:
         h2h_list: List[Dict[str, Any]],
         league_code: Optional[str],
         tactical_matchup: Optional[Dict[str, Any]] = None,
+        prematch_ctx: Optional[Dict[str, Any]] = None,
+        match_nature: Optional[Dict[str, Any]] = None,
+        forward_schedule: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Score a candidate pick across 8 real-data dimensions without distorting calibrated probabilities."""
+        """Score a candidate pick across 12 real-data dimensions without distorting calibrated probabilities."""
         mk = pick.get("market") or ""
         side = pick.get("code") or pick.get("side") or ""
         prob = float(pick.get("prob") or 0.0)
@@ -3941,37 +4010,49 @@ class FootballPredictorEngine:
             f2_st, f2_d, f2_n = "risk", -8.0, f"模型分歧較大 ({agr_m}/{tot_m})"
         factors.append({"key": "consensus", "label": "模型共識度", "status": f2_st, "delta": f2_d, "note": f2_n})
 
-        # 3. Live Odds Movement (Steam / Drift)
+        # 3. Live Odds Movement (Steam / Drift + External Sharp Lead Steam)
         f3_st, f3_d, f3_n = "missing", 0.0, "暫無顯著賠率異動"
         if odds_movement:
             d_pct = 0.0
-            if mk in ("HAD", "HDC") and side in ("H", "D", "A"):
-                d_pct = float((odds_movement.get("had_delta_pct") or {}).get(side, 0.0))
-            elif mk == "HIL":
-                ov_d = float(odds_movement.get("hil_delta_over_pct") or 0.0)
-                d_pct = ov_d if side == "H" else -ov_d
-            if d_pct >= 3.5:
-                f3_st, f3_d, f3_n = "positive", 5.0, f"資金順勢跌水 (+{d_pct:.1f}%)"
-            elif d_pct <= -3.5:
-                f3_st, f3_d, f3_n = "risk", -10.0, f"臨場升水背馳 ({d_pct:.1f}%)"
+            sl_hit = bool(
+                odds_movement.get("sharp_lead_steam")
+                and mk in ("HAD", "HDC")
+                and odds_movement.get("sharp_lead_side") == side
+            )
+            if sl_hit:
+                sl_d = float(odds_movement.get("sharp_lead_delta_pct") or 0.0)
+                f3_st, f3_d, f3_n = "positive", 7.0, f"外圍領先急跌水 (+{sl_d:.1f}%) 馬會未跟水"
             else:
-                f3_st, f3_d, f3_n = "neutral", 0.0, "盤口水位平穩"
+                if mk in ("HAD", "HDC") and side in ("H", "D", "A"):
+                    d_pct = float((odds_movement.get("had_delta_pct") or {}).get(side, 0.0))
+                elif mk in ("HIL", "FHL"):
+                    ov_d = float(odds_movement.get("hil_delta_over_pct") or 0.0)
+                    d_pct = ov_d if side == "H" else -ov_d
+                if d_pct >= 3.5:
+                    f3_st, f3_d, f3_n = "positive", 5.0, f"資金順勢跌水 (+{d_pct:.1f}%)"
+                elif d_pct <= -3.5:
+                    f3_st, f3_d, f3_n = "risk", -10.0, f"臨場升水背馳 ({d_pct:.1f}%)"
+                else:
+                    f3_st, f3_d, f3_n = "neutral", 0.0, "盤口水位平穩"
         factors.append({"key": "odds_flow", "label": "臨場資金流", "status": f3_st, "delta": f3_d, "note": f3_n})
 
-        # 4. International Sharp Odds Edge (DraftKings vs HKJC)
+        # 4. International Sharp Odds Edge (Multi-book consensus vs HKJC, including Draw & O/U)
         f4_st, f4_d, f4_n = "missing", 0.0, "未匹配國際盤口"
         if intl_comparison:
-            if mk in ("HAD", "HDC") and side in ("H", "A"):
-                edge = float(intl_comparison.get("hkjc_edge_H" if side == "H" else "hkjc_edge_A") or 0.0)
-                prov = intl_comparison.get("provider") or "國際盤"
+            prov = intl_comparison.get("provider") or "國際盤"
+            if mk in ("HAD", "HDC") and side in ("H", "D", "A"):
+                edge_key = f"hkjc_edge_{side}" if side in ("H", "D", "A") else "hkjc_edge_H"
+                edge = float(intl_comparison.get(edge_key) or 0.0)
                 if edge >= 2.0:
                     f4_st, f4_d, f4_n = "positive", 4.0, f"優於 {prov} (+{edge:.1f}%)"
                 elif edge <= -3.0:
                     f4_st, f4_d, f4_n = "risk", -4.0, f"差於 {prov} ({edge:.1f}%)"
                 else:
                     f4_st, f4_d, f4_n = "neutral", 0.0, f"與 {prov} 貼近 ({edge:+.1f}%)"
+            elif mk == "HIL" and intl_comparison.get("over_under"):
+                f4_st, f4_d, f4_n = "neutral", 0.0, f"{prov} 參考大細線 {intl_comparison['over_under']} 球"
             else:
-                f4_st, f4_d, f4_n = "neutral", 0.0, "國際主客和已同步"
+                f4_st, f4_d, f4_n = "neutral", 0.0, f"{prov} 主客和已同步"
         factors.append({"key": "intl_odds", "label": "國際銳盤對比", "status": f4_st, "delta": f4_d, "note": f4_n})
 
         # 5. 72h News Intelligence
@@ -4117,6 +4198,75 @@ class FootballPredictorEngine:
             else:
                 f9_st, f9_d, f9_n = "neutral", 0.0, "雙方踢法未見明顯相剋"
         factors.append({"key": "tactical", "label": "戰術風格相剋", "status": f9_st, "delta": f9_d, "note": f9_n})
+
+        # 10. Forward Look-Ahead Schedule / Midweek Cup Rotation Trap
+        f10_st, f10_d, f10_n = "neutral", 0.0, "未來 4 日無緊密快車"
+        if forward_schedule:
+            h_nh = forward_schedule.get("home_next_hours")
+            a_nh = forward_schedule.get("away_next_hours")
+            h_busy = bool(h_nh is not None and float(h_nh) <= 96.0)
+            a_busy = bool(a_nh is not None and float(a_nh) <= 96.0)
+            if mk in ("HAD", "HDC") and side in ("H", "A"):
+                own_busy = h_busy if side == "H" else a_busy
+                opp_busy = a_busy if side == "H" else h_busy
+                own_hrs = h_nh if side == "H" else a_nh
+                opp_hrs = a_nh if side == "H" else h_nh
+                if own_busy and not opp_busy:
+                    f10_st, f10_d, f10_n = "risk", -3.5, f"支持方 {int(round(float(own_hrs)/24.0))} 日後再戰，防留力輪換"
+                elif opp_busy and not own_busy:
+                    f10_st, f10_d, f10_n = "positive", 2.5, f"對手 {int(round(float(opp_hrs)/24.0))} 日後快車，或有輪換空間"
+                elif own_busy and opp_busy:
+                    f10_st, f10_d, f10_n = "neutral", 0.0, "雙方未來 4 日均須應付快車"
+            elif h_busy or a_busy:
+                f10_st, f10_d, f10_n = "neutral", 0.0, "部分球隊 4 日內有快車（已防範輪換）"
+        factors.append({"key": "forward_sched", "label": "未來賽程留力", "status": f10_st, "delta": f10_d, "note": f10_n})
+
+        # 11. Derby Rivalry & Knockout Cup Psychology
+        f11_st, f11_d, f11_n = "neutral", 0.0, "常規聯賽環境"
+        if match_nature and (match_nature.get("is_derby") or match_nature.get("is_cup")):
+            lbl_mn = match_nature.get("label") or "關鍵盃戰"
+            if mk == "HAD" and side == "D":
+                f11_st, f11_d, f11_n = "positive", 3.0, f"{lbl_mn}緊張膠著，利好和局"
+            elif mk == "HDC":
+                try:
+                    h_ln = float(str(pick.get("line") or "0").split("/")[0])
+                except ValueError:
+                    h_ln = 0.0
+                giving_deep = (side == "H" and h_ln <= -1.25) or (side == "A" and h_ln >= 1.25)
+                taking_dog = (side == "H" and h_ln >= 0.5) or (side == "A" and h_ln <= -0.5)
+                if giving_deep:
+                    f11_st, f11_d, f11_n = "risk", -4.0, f"{lbl_mn}不易大炒，深盤讓球風險偏高"
+                elif taking_dog:
+                    f11_st, f11_d, f11_n = "positive", 2.0, f"{lbl_mn}分差收窄，利好受讓方"
+                else:
+                    f11_st, f11_d, f11_n = "neutral", 0.0, f"{lbl_mn}（已套用和局與分差收斂修正）"
+            else:
+                f11_st, f11_d, f11_n = "neutral", 0.0, f"{lbl_mn}（已納入膠著修正）"
+        factors.append({"key": "match_nature", "label": "打吡 / 盃賽心態", "status": f11_st, "delta": f11_d, "note": f11_n})
+
+        # 12. Real-World Match Context (Weather, Referee, Official Key Scorer Absence)
+        f12_st, f12_d, f12_n = "missing", 0.0, "暫無天氣/球證/傷停異常"
+        if prematch_ctx:
+            wx = prematch_ctx.get("weather")
+            ref = prematch_ctx.get("referee")
+            h_ka = bool(prematch_ctx.get("home_key_absent"))
+            a_ka = bool(prematch_ctx.get("away_key_absent"))
+            wx_heavy = bool(prematch_ctx.get("weather_heavy"))
+            if mk in ("HAD", "HDC") and side in ("H", "A") and ((side == "H" and h_ka) or (side == "A" and a_ka)):
+                f12_st, f12_d, f12_n = "risk", -8.0, "官方確認頭號射手缺陣"
+            elif mk in ("HAD", "HDC") and side in ("H", "A") and ((side == "H" and a_ka) or (side == "A" and h_ka)):
+                f12_st, f12_d, f12_n = "positive", 4.0, "對手頭號射手確認缺陣"
+            elif mk in ("HIL", "FHL") and wx_heavy and side == "H":
+                f12_st, f12_d, f12_n = "risk", -5.0, f"{wx['label']}，不利大波"
+            elif mk in ("HIL", "FHL") and wx_heavy and side == "L":
+                f12_st, f12_d, f12_n = "positive", 3.0, f"{wx['label']}，利好入球細"
+            elif ref and ref.get("strict"):
+                f12_st, f12_d, f12_n = "risk", -2.0, f"主球證 {ref['name']} 嚴厲多牌，紅牌波動偏高"
+            elif wx:
+                f12_st, f12_d, f12_n = "neutral", 0.0, f"{wx['city']} {wx['label']}"
+            elif ref:
+                f12_st, f12_d, f12_n = "neutral", 0.0, f"主球證 {ref['name']}"
+        factors.append({"key": "env_context", "label": "天氣 · 球證 · 陣容", "status": f12_st, "delta": f12_d, "note": f12_n})
 
         delta_total = round(sum(float(f["delta"]) for f in factors), 1)
         pos_cnt = sum(1 for f in factors if f["status"] == "positive")

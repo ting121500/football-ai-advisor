@@ -32,7 +32,7 @@ from .data_fetcher import (
     parse_kickoff_ts,
 )
 
-NEWS_CACHE_PATH = CACHE_DIR / "match_news_v8.json"
+NEWS_CACHE_PATH = CACHE_DIR / "match_news_v9.json"
 
 PREVIEW_NOISE_RE = re.compile(
     r"\b(predicted xi|predicted lineups?|how to watch|match preview|preview:|"
@@ -443,7 +443,8 @@ class NewsIntelEngine:
             matched_articles: List[Dict[str, Any]] = []
             seen_titles = set()
 
-            candidates = list(gnews_by_mid.get(mid, [])) + global_pool
+            es_match_news = list(es_sum.get("match_news") or [])
+            candidates = es_match_news + list(gnews_by_mid.get(mid, [])) + global_pool
             for art in candidates:
                 t_raw = f"{art['title']} {art.get('desc', '')}"
                 t_low = t_raw.lower()
