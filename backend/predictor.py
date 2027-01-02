@@ -3224,60 +3224,76 @@ class FootballPredictorEngine:
         if not h2h_list and espn_sum.get("h2h"):
             h2h_list = espn_sum["h2h"][:5]
 
-        # Win-More Full-Spectrum Value Pool (H1/H2 double-positive ROI verified):
-        # 1) Core Value Band: 1.72-2.85, prob >= 45%, EV >= +3.5%
-        # 2) Underdog / Draw Value Band: 2.40-4.20, prob >= 28%, EV >= +6.0% (or >= +4.5% w/ sharp lead steam)
+        # Annotate all candidates with predicted CLV, fair-odds discount, external sharp fair odds & double-undervalued flag
+        for c_item in candidates:
+            mk_ci = c_item.get("market") or ""
+            sd_ci = c_item.get("code") or c_item.get("side") or ""
+            if pred_clv_hda:
+                if mk_ci in ("HAD", "FHA") and sd_ci in ("H", "D", "A"):
+                    c_item["pred_clv_pct"] = pred_clv_hda[sd_ci]
+                elif mk_ci == "HDC" and sd_ci in ("H", "A"):
+                    c_item["pred_clv_pct"] = pred_clv_hda[sd_ci]
+            od_ci = float(c_item.get("odds") or 0.0)
+            fo_ci = float(c_item.get("fair_odds") or 0.0)
+            c_item["odds_discount"] = round(od_ci - fo_ci, 2) if (od_ci > 1.0 and fo_ci > 1.0) else None
+            if intl_comparison:
+                sfo_ci = self._calc_sharp_fair_odds(c_item, intl_comparison)
+                se_ci = self._calc_sharp_edge_for_pick(c_item, intl_comparison)
+                c_item["sharp_fair_odds"] = sfo_ci
+                c_item["sharp_edge_pct"] = se_ci
+                c_item["double_undervalued"] = bool(
+                    fo_ci > 1.0 and fo_ci < od_ci and sfo_ci is not None and sfo_ci < od_ci
+                )
+            else:
+                c_item["sharp_fair_odds"] = None
+                c_item["double_undervalued"] = False
+
+        # Option A (1.70-2.99 Fair-Odds Value Focus): proven live-ledger profitable zone (blocks <1.70 & >=3.00)
+        # 1) Core Value Band: 1.70-2.85, prob >= 42%, fair_odds < odds, EV >= +3.5%
+        # 2) Upper Mid-Odds Value Band: 2.40-2.99, prob >= 34%, fair_odds < odds, EV >= +5.0% (or >= +4.0% w/ sharp/double confirm)
         sl_side = (odds_movement or {}).get("sharp_lead_side") if (odds_movement or {}).get("sharp_lead_steam") else None
 
         def _is_underdog_value(c: Dict[str, Any]) -> bool:
             if c["market"] not in ("HAD", "FHA", "HDC", "HIL", "FHL"):
                 return False
-            if not (2.40 <= c["odds"] <= 4.20 and c["prob"] >= 28.0):
+            if not (2.40 <= c["odds"] <= 2.99 and c["prob"] >= 34.0 and float(c.get("fair_odds") or 99.0) < c["odds"]):
                 return False
             has_sl = bool(sl_side and c["market"] in ("HAD", "HDC", "FHA") and (c.get("code") or c.get("side")) == sl_side)
-            return c["ev"] >= (4.5 if has_sl else 6.0)
+            return c["ev"] >= (4.0 if (has_sl or c.get("double_undervalued")) else 5.0)
 
         def _is_core_value(c: Dict[str, Any]) -> bool:
             mk_c = c["market"]
+            if float(c.get("fair_odds") or 99.0) >= c["odds"]:
+                return False
             if mk_c == "CHL":
                 return (
                     bool(c.get("has_corn_depth"))
                     and float(c.get("line_gap") or 0.0) >= 0.90
-                    and 1.72 <= c["odds"] <= 2.65
+                    and 1.70 <= c["odds"] <= 2.65
                     and c["ev"] >= 4.5
-                    and c["prob"] >= 48.0
+                    and c["prob"] >= 45.0
                 )
             if mk_c == "FCH":
                 return (
                     bool(c.get("has_corn_depth"))
                     and float(c.get("line_gap") or 0.0) >= 0.45
-                    and 1.72 <= c["odds"] <= 2.55
+                    and 1.70 <= c["odds"] <= 2.55
                     and c["ev"] >= 5.5
-                    and c["prob"] >= 48.0
+                    and c["prob"] >= 45.0
                 )
             return (
                 mk_c in ("HAD", "FHA", "HDC", "HIL", "FHL")
-                and 1.72 <= c["odds"] <= 2.85
+                and 1.70 <= c["odds"] <= 2.85
                 and c["ev"] >= 3.5
-                and c["prob"] >= 45.0
+                and c["prob"] >= 42.0
             )
 
         roi_pool = [c for c in candidates if _is_core_value(c) or _is_underdog_value(c)]
-        practical = roi_pool if roi_pool else [c for c in candidates if 1.30 <= c["odds"] <= 4.20 and c["prob"] >= 40.0]
+        practical = roi_pool if roi_pool else [c for c in candidates if 1.30 <= c["odds"] <= 2.99 and c["prob"] >= 40.0]
         if not practical:
-            practical = [c for c in candidates if 1.25 <= c["odds"] <= 4.80 and c["prob"] >= 28.0] or candidates
+            practical = [c for c in candidates if 1.25 <= c["odds"] <= 3.60 and c["prob"] >= 30.0] or candidates
 
-        # Attach predicted CLV (P_close - P_open in pct pts) to all qualifying candidates
-        if pred_clv_hda:
-            for c_item in candidates:
-                mk_ci = c_item.get("market") or ""
-                sd_ci = c_item.get("code") or c_item.get("side") or ""
-                if mk_ci in ("HAD", "FHA") and sd_ci in ("H", "D", "A"):
-                    c_item["pred_clv_pct"] = pred_clv_hda[sd_ci]
-                elif mk_ci == "HDC" and sd_ci in ("H", "A"):
-                    c_item["pred_clv_pct"] = pred_clv_hda[sd_ci]
-
-        # Profit-First Base Score + CLV Front-Run + Golden Band (1.72-2.15) + All-Factor Decision Engine
+        # Profit-First Base Score + Double-Undervalued + CLV Front-Run + Golden Band (1.70-2.15)
         ev_cap_hi = 15.0 if data_level == "full_ml" else 8.0
 
         def _base_score(c: Dict[str, Any]) -> float:
@@ -3286,18 +3302,20 @@ class FootballPredictorEngine:
             ev_clamped = float(np.clip(c["ev"], -6.0, ev_cap_hi))
             in_core = _is_core_value(c)
             in_dog = _is_underdog_value(c)
-            band_bonus = 6.0 if in_dog else (5.0 if in_core else -6.0)
-            # Proven live-ledger Golden Band (1.72-2.15) stability bonus on low-vig core markets
+            band_bonus = 5.5 if in_core else (5.0 if in_dog else -6.0)
+            # Proven live-ledger Golden Band (1.70-2.15) stability bonus on low-vig core markets
             golden_bonus = (
                 3.0
-                if (c["market"] in ("HDC", "HIL", "FHL") and 1.72 <= c["odds"] <= 2.15 and c["ev"] >= 3.5)
+                if (c["market"] in ("HDC", "HIL", "FHL") and 1.70 <= c["odds"] <= 2.15 and c["ev"] >= 3.5)
                 else 0.0
             )
+            # Double-confirmed undervalued bonus (both model fair_odds & sharp external fair_odds < HKJC odds)
+            dbl_bonus = 5.5 if c.get("double_undervalued") else 0.0
             # CLV Steam Predictor: front-run predicted sharp inflow, penalize predicted adverse drift
             clv_p = c.get("pred_clv_pct")
             clv_bonus = 3.5 if (clv_p is not None and clv_p >= 0.8) else (-4.0 if (clv_p is not None and clv_p <= -1.0) else 0.0)
             sl_bonus = 7.0 if (sl_side and c["market"] in ("HAD", "HDC") and (c.get("code") or c.get("side")) == sl_side) else 0.0
-            return (ev_clamped * 2.45) + (c["prob"] * 0.30) + main_bonus + band_bonus + golden_bonus + clv_bonus + sl_bonus
+            return (ev_clamped * 2.45) + (c["prob"] * 0.30) + main_bonus + band_bonus + golden_bonus + dbl_bonus + clv_bonus + sl_bonus
 
         raw_best = max(practical, key=_base_score) if practical else None
         scored_practical: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
@@ -3331,15 +3349,29 @@ class FootballPredictorEngine:
         ):
             switched_from = raw_best.get("selection")
 
-        # Dedicated Steady Mid-Odds pick across all 7 target markets (1.72-2.60, prob >= 50%, EV >= 2.0%) for Tab 2
+        # Dedicated 1.70-2.99 Fair-Odds Discount pick (fair_odds < hkjc_odds, all 7 markets, sharp-trap guarded) for Tab 2
         steady_pool = [
             c for c in candidates
             if c["market"] in ("HAD", "FHA", "HDC", "HIL", "FHL", "CHL", "FCH")
-            and 1.72 <= c["odds"] <= 2.60
-            and c["prob"] >= 50.0
-            and c["ev"] >= (4.5 if c["market"] in ("CHL", "FCH") else 2.0)
+            and 1.70 <= c["odds"] <= 2.99
+            and float(c.get("fair_odds") or 99.0) < c["odds"]
+            and c["ev"] >= (
+                4.5 if c["market"] in ("CHL", "FCH")
+                else (2.0 if c.get("double_undervalued") else 3.0)
+            )
+            and (c.get("sharp_edge_pct") is None or float(c["sharp_edge_pct"]) > -3.5)
+            and float(c.get("pred_clv_pct") or 0.0) > -1.0
         ]
-        steady_pool.sort(key=lambda c: (c["ev"] * 1.8 + c["prob"] * 0.6), reverse=True)
+        steady_pool.sort(
+            key=lambda c: (
+                (12.0 if c.get("double_undervalued") else 0.0)
+                + c["ev"] * 2.2
+                + (4.0 if float(c.get("pred_clv_pct") or 0.0) >= 0.8 else 0.0)
+                + c["prob"] * 0.25
+                + (2.5 if c.get("main") else 0.0)
+            ),
+            reverse=True,
+        )
         steady_pick = steady_pool[0] if steady_pool else None
 
         # Dedicated >= 65% calibrated High-Win-Rate Reference pick (includes low-vig HDC/FHL, blocks -9% EV traps)
@@ -3800,6 +3832,44 @@ class FootballPredictorEngine:
             return float(ed_k) if ed_k is not None else None
         return None
 
+    @staticmethod
+    def _calc_sharp_fair_odds(
+        pick: Dict[str, Any], intl_comparison: Optional[Dict[str, Any]]
+    ) -> Optional[float]:
+        """Compute devigged international sharp fair decimal odds for matching HAD, HDC, or HIL pick."""
+        if not pick or not intl_comparison:
+            return None
+        mk = (pick.get("market") or "").upper()
+        sd = pick.get("code") or pick.get("side") or ""
+        if mk == "HAD" and sd in ("H", "D", "A"):
+            pr = intl_comparison.get(f"prob_{sd}")
+            if pr is not None and float(pr) > 2.0:
+                return round(100.0 / float(pr), 2)
+            return None
+        if mk == "HIL" and sd in ("H", "L"):
+            ext_ou = intl_comparison.get("over_under")
+            p_ov = intl_comparison.get("prob_over")
+            p_un = intl_comparison.get("prob_under")
+            if ext_ou is not None and p_ov is not None and p_un is not None:
+                ln_vals = parse_line_condition(str(pick.get("line") or ""))
+                if ln_vals and abs((sum(ln_vals) / len(ln_vals)) - float(ext_ou)) <= 0.10:
+                    pr = float(p_ov) if sd == "H" else float(p_un)
+                    if pr > 2.0:
+                        return round(100.0 / pr, 2)
+            return None
+        if mk == "HDC" and sd in ("H", "A"):
+            ext_sp = intl_comparison.get("spread_line")
+            p_sh = intl_comparison.get("prob_spread_H")
+            p_sa = intl_comparison.get("prob_spread_A")
+            if ext_sp is not None and p_sh is not None and p_sa is not None:
+                ln_vals = parse_line_condition(str(pick.get("line") or ""))
+                if ln_vals and abs((sum(ln_vals) / len(ln_vals)) - float(ext_sp)) <= 0.10:
+                    pr = float(p_sh) if sd == "H" else float(p_sa)
+                    if pr > 2.0:
+                        return round(100.0 / pr, 2)
+            return None
+        return None
+
     def _classify_sniper_tier(
         self,
         best_pick: Optional[Dict[str, Any]],
@@ -3883,43 +3953,47 @@ class FootballPredictorEngine:
 
         is_underdog_band = (
             mk in ("HAD", "FHA", "HDC", "HIL", "FHL")
-            and 2.40 <= odds_v <= 4.20
-            and prob >= 28.0
-            and ev >= (4.5 if (sharp_lead_hit or sharp_confirmed) else 6.0)
+            and 2.40 <= odds_v <= 2.99
+            and float(best_pick.get("fair_odds") or 99.0) < odds_v
+            and prob >= 34.0
+            and ev >= (4.0 if (sharp_lead_hit or sharp_confirmed or best_pick.get("double_undervalued")) else 5.0)
         )
         if mk == "CHL":
             is_core_band = (
                 bool(best_pick.get("has_corn_depth"))
                 and float(best_pick.get("line_gap") or 0.0) >= 0.90
-                and 1.72 <= odds_v <= 2.65
-                and prob >= 48.0
+                and 1.70 <= odds_v <= 2.65
+                and float(best_pick.get("fair_odds") or 99.0) < odds_v
+                and prob >= 45.0
                 and ev >= 4.5
             )
         elif mk == "FCH":
             is_core_band = (
                 bool(best_pick.get("has_corn_depth"))
                 and float(best_pick.get("line_gap") or 0.0) >= 0.45
-                and 1.72 <= odds_v <= 2.55
-                and prob >= 48.0
+                and 1.70 <= odds_v <= 2.55
+                and float(best_pick.get("fair_odds") or 99.0) < odds_v
+                and prob >= 45.0
                 and ev >= 5.5
             )
         else:
             is_core_band = (
                 mk_allowed
-                and 1.72 <= odds_v <= 2.85
-                and prob >= 45.0
+                and 1.70 <= odds_v <= 2.85
+                and float(best_pick.get("fair_odds") or 99.0) < odds_v
+                and prob >= 42.0
                 and ev >= min_ev_a
             )
         value_profile = (
             "SHARP_STEAM" if sharp_lead_hit
-            else ("UNDERDOG_VALUE" if (is_underdog_band and prob < 48.0) else "CORE_VALUE")
+            else ("UNDERDOG_VALUE" if (is_underdog_band and prob < 45.0) else "CORE_VALUE")
         )
 
         pred_clv = best_pick.get("pred_clv_pct")
         clv_steam_confirmed = bool(pred_clv is not None and float(pred_clv) >= 0.8)
         clv_drift_warn = bool(pred_clv is not None and float(pred_clv) <= -1.0)
 
-        # S-Tier: Sharp Lead Steam, High-EV Underdog Value, or Core Golden Band with full consensus
+        # S-Tier: Sharp Lead Steam, High-EV Mid-Odds Value, or Core Band with full consensus (strictly 1.70-2.99)
         is_s_tier = (
             mk_allowed
             and not news_risk
@@ -3929,15 +4003,15 @@ class FootballPredictorEngine:
             and consensus.get("agreement", 0) >= max(tot_models - 1, 1)
             and float(consensus.get("spread_pct", 99.0)) <= 9.0
             and (
-                (sharp_lead_hit and 1.72 <= odds_v <= 4.20 and prob >= 28.0 and ev >= 4.5)
-                or (is_underdog_band and ev >= 8.0 and consensus.get("agreement", 0) >= tot_models)
+                (sharp_lead_hit and 1.70 <= odds_v <= 2.99 and prob >= 34.0 and ev >= 4.0)
+                or (is_underdog_band and ev >= 7.0 and consensus.get("agreement", 0) >= tot_models)
                 or (
                     is_core_band
                     and consensus.get("agreement", 0) >= tot_models
                     and float(consensus.get("spread_pct", 99.0)) <= 8.5
                     and (
                         (prob >= 56.0 and ev >= min_ev_s)
-                        or (prob >= 52.0 and ev >= (min_ev_s + 1.0) and (support_steam or sharp_confirmed or clv_steam_confirmed))
+                        or (prob >= 50.0 and ev >= (min_ev_s + 1.0) and (support_steam or sharp_confirmed or clv_steam_confirmed or best_pick.get("double_undervalued")))
                     )
                 )
             )
@@ -3970,7 +4044,7 @@ class FootballPredictorEngine:
             vig_note = f"（高抽水盤口 {market_vig_pct:.1f}% 需 EV >= +{min_ev_a:.1f}%）" if high_vig else ""
             return {
                 "tier": "NO_BET", "label": "建議觀望 / 跳過", "short_label": "建議跳過",
-                "reason": f"未達盈利門檻（主流盤需 1.72–2.85 且 EV >= +{min_ev_a:.1f}%，或冷門價值盤 2.40–4.20 且 EV >= +6.0%{vig_note}），寧缺勿濫。",
+                "reason": f"未達 1.70–2.99 折讓盈利門檻（需合理賠率低過馬會且 EV >= +{min_ev_a:.1f}%，2.40–2.99 需 EV >= +5.0%{vig_note}），寧缺勿濫。",
                 "support_steam": support_steam, "sharp_lead_steam": sharp_lead_hit,
                 "adverse_drift": False, "news_risk": news_risk,
                 "sharp_confirmed": sharp_confirmed,

@@ -464,8 +464,8 @@ async function showTopPicks(silent = false) {
     }
 
     const nowMs = Date.now();
-    const freshPicks = (data.picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 10);
-    const freshSteady = (data.steady_picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 10);
+    const freshPicks = (data.picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 12);
+    const freshSteady = (data.steady_picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 16);
     const freshHighWin = (data.high_win_picks || []).filter((p) => !isStartedNow(p, nowMs)).slice(0, 10);
     const brakeOn = Boolean(data.drawdown_brake_active);
     state.topPicks = freshPicks;
@@ -518,11 +518,12 @@ async function showTopPicks(silent = false) {
                 state.picksTab === "high_win"
                   ? `<span class="tag tag-accent">高勝率 >= 65%</span>`
                   : state.picksTab === "steady"
-                    ? `<span class="tag tag-accent">穩健中賠 1.72-2.60</span>`
+                    ? `<span class="tag tag-accent">折讓 1.70-2.99</span>`
                     : tierTagHtml(p.sniper_tier)
               }
+              ${p.double_undervalued && p.sharp_fair_odds ? `<span class="tag tag-seal mono">雙重低估 · 外圍 ${fmtOdds(p.sharp_fair_odds)}</span>` : ""}
               ${state.picksTab === "mode_c" && p.sharp_lead_steam ? `<span class="tag tag-seal">外圍領先跌水</span>` : ""}
-              ${state.picksTab === "mode_c" && p.value_profile === "UNDERDOG_VALUE" ? `<span class="tag tag-amber">冷門價值盤</span>` : ""}
+              ${state.picksTab === "mode_c" && p.value_profile === "UNDERDOG_VALUE" ? `<span class="tag tag-amber">中高賠價值盤</span>` : ""}
               ${state.picksTab === "mode_c" && p.suggested_units > 0 ? `<span class="tag mono">1/5 Kelly ${Number(p.suggested_units).toFixed(1)}u (${fmtStakeHkd(p.suggested_units)})</span>` : ""}
               ${p.lock_status === "LOCKED_FINAL" ? `<span class="tag tag-accent">${p.lineup_confirmed ? "已確認正選" : "臨場已鎖定"}</span>` : (p.lock_status === "EARLY_WATCH" ? `<span class="tag">${fmtLockCountdown(p, nowMs)}</span>` : "")}
               ${p.sharp_edge_pct !== null && p.sharp_edge_pct !== undefined && Number(p.sharp_edge_pct) >= 1.0 ? `<span class="tag tag-seal mono">銳盤錯價 +${Number(p.sharp_edge_pct).toFixed(1)}%</span>` : ""}
@@ -542,7 +543,11 @@ async function showTopPicks(silent = false) {
               </div>
               <div class="pick-odds-col">
                 <div class="pick-odds">${fmtOdds(p.best_pick.odds)}</div>
-                <div class="pick-prob">校準勝率 ${fmtPct(p.best_pick.prob)}</div>
+                ${
+                  p.best_pick.fair_odds && Number(p.best_pick.fair_odds) < Number(p.best_pick.odds)
+                    ? `<div class="pick-prob mono">合理 ${fmtOdds(p.best_pick.fair_odds)} (+${(Number(p.best_pick.odds) - Number(p.best_pick.fair_odds)).toFixed(2)}) · ${fmtPct(p.best_pick.prob)}</div>`
+                    : `<div class="pick-prob">校準勝率 ${fmtPct(p.best_pick.prob)}</div>`
+                }
               </div>
             </div>
             <div class="pick-foot">
@@ -566,15 +571,15 @@ async function showTopPicks(silent = false) {
           )
         : state.picksTab === "steady"
           ? renderStateBox(
-              "暫無達標穩健中賠盤場次",
-              `已掃描 ${upcomingCount} 場未開波賽事，暫未有同時符合 1.72-2.60 賠率、勝率 >= 50% 且 EV >= +2.0% 嘅場次。`,
+              "暫無達標折讓中賠場次（1.70-2.99）",
+              `已掃描 ${upcomingCount} 場未開波賽事，暫未有同時符合賠率 1.70-2.99、合理賠率低過馬會開盤（EV >= +3.0% 或雙重低估 EV >= +2.0%）且模型共識穩定嘅場次。`,
               "查看高盈利價值盤",
               "switchModeCBtn"
             )
           : renderStateBox(
               "今日暫無達標盈利價值盤（寧缺勿濫）",
-              `已掃描 ${upcomingCount} 場未開波賽事，但未有場次通過盈利門檻（主流盤 1.72-2.85 或冷門價值盤 2.40-4.20 且 EV >= +6.0%）。你可以切換睇「穩健中賠盤」或保留本金。`,
-              freshSteady.length ? `睇穩健中賠盤 (${freshSteady.length} 場)` : "查看全部球賽",
+              `已掃描 ${upcomingCount} 場未開波賽事，暫未有場次通過 1.70-2.99 折讓盈利門檻（合理賠率低過馬會且 EV >= +3.5%）。你可以切換睇「折讓中賠 1.70-2.99」或保留本金。`,
+              freshSteady.length ? `睇折讓中賠 1.70-2.99 (${freshSteady.length} 場)` : "查看全部球賽",
               freshSteady.length ? "switchSteadyBtn" : "gotoMatchesBtn"
             );
 
@@ -587,7 +592,7 @@ async function showTopPicks(silent = false) {
         </div>
         <div class="u-row-4" role="tablist" aria-label="精選模式切換">
           <button class="nav-tab ${state.picksTab === "mode_c" ? "is-active" : ""}" id="tabModeC" type="button" role="tab" aria-selected="${state.picksTab === "mode_c"}">高盈利價值盤 (${freshPicks.length})</button>
-          <button class="nav-tab ${state.picksTab === "steady" ? "is-active" : ""}" id="tabSteady" type="button" role="tab" aria-selected="${state.picksTab === "steady"}">穩健中賠盤 (${freshSteady.length})</button>
+          <button class="nav-tab ${state.picksTab === "steady" ? "is-active" : ""}" id="tabSteady" type="button" role="tab" aria-selected="${state.picksTab === "steady"}">折讓中賠 1.70-2.99 (${freshSteady.length})</button>
           <button class="nav-tab ${state.picksTab === "high_win" ? "is-active" : ""}" id="tabHighWin" type="button" role="tab" aria-selected="${state.picksTab === "high_win"}">高勝率 >= 65% (${freshHighWin.length})</button>
         </div>
       </div>
