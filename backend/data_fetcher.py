@@ -1590,7 +1590,7 @@ class FootballDataHub:
         Fetch live ESPN match summaries (Bet 365 / DraftKings odds, starting lineups when published,
         and season-series H2H) for active HKJC matches whose league is tracked on ESPN.
         """
-        cache_file = CACHE_DIR / "espn_summaries_v9.json"
+        cache_file = CACHE_DIR / "espn_summaries_v10.json"
         now = time.time()
         if cache_file.exists():
             try:
@@ -1616,7 +1616,8 @@ class FootballDataHub:
                 continue
             by_slug.setdefault(slug, []).append(m)
 
-        if not by_slug:
+        odds_api_key = os.environ.get("ODDS_API_KEY", "").strip()
+        if not by_slug and not odds_api_key:
             return len(self.espn_match_summaries)
 
         hkt = timezone(timedelta(hours=8))
@@ -1629,107 +1630,150 @@ class FootballDataHub:
         matched_events: List[Tuple[str, str, str]] = []  # (hkjc_mid, slug, espn_event_id)
 
         async with httpx.AsyncClient(timeout=14.0, follow_redirects=True) as client:
-            async def _fetch_sb(slug: str, day_s: str) -> Tuple[str, List[Dict[str, Any]]]:
-                url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={day_s}&limit=100"
-                async with sem:
-                    try:
-                        r = await client.get(url)
-                        return slug, ((r.json().get("events") or []) if r.status_code == 200 else [])
-                    except Exception:
-                        return slug, []
+            if by_slug:
+                async def _fetch_sb(slug: str, day_s: str) -> Tuple[str, List[Dict[str, Any]]]:
+                    url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={day_s}&limit=100"
+                    async with sem:
+                        try:
+                            r = await client.get(url)
+                            return slug, ((r.json().get("events") or []) if r.status_code == 200 else [])
+                        except Exception:
+                            return slug, []
 
-            sb_results = await asyncio.gather(
-                *[_fetch_sb(s, ds) for s in by_slug.keys() for ds in day_strs],
-                return_exceptions=True,
-            )
-            for item in sb_results:
-                if not isinstance(item, tuple):
-                    continue
-                slug, evs = item
-                if not evs:
-                    continue
-                ev_pairs = []
-                for ev in evs:
-                    comp = (ev.get("competitions") or [{}])[0]
-                    comps = comp.get("competitors") or []
-                    hc = next((c for c in comps if c.get("homeAway") == "home"), None)
-                    ac = next((c for c in comps if c.get("homeAway") == "away"), None)
-                    if not hc or not ac:
+                sb_results = await asyncio.gather(
+                    *[_fetch_sb(s, ds) for s in by_slug.keys() for ds in day_strs],
+                    return_exceptions=True,
+                )
+                for item in sb_results:
+                    if not isinstance(item, tuple):
                         continue
-                    hn = normalize_team_name((hc.get("team") or {}).get("displayName") or "")
-                    an = normalize_team_name((ac.get("team") or {}).get("displayName") or "")
-                    ev_pairs.append((str(ev.get("id") or ""), hn, an))
+                    slug, evs = item
+                    if not evs:
+                        continue
+                    ev_pairs = []
+                    for ev in evs:
+                        comp = (ev.get("competitions") or [{}])[0]
+                        comps = comp.get("competitors") or []
+                        hc = next((c for c in comps if c.get("homeAway") == "home"), None)
+                        ac = next((c for c in comps if c.get("homeAway") == "away"), None)
+                        if not hc or not ac:
+                            continue
+                        hn = normalize_team_name((hc.get("team") or {}).get("displayName") or "")
+                        an = normalize_team_name((ac.get("team") or {}).get("displayName") or "")
+                        ev_pairs.append((str(ev.get("id") or ""), hn, an))
 
-                for m in by_slug.get(slug, []):
-                    mh = (m.get("homeTeam") or {}).get("name_en") or ""
-                    ma = (m.get("awayTeam") or {}).get("name_en") or ""
-                    h_names = [p[1] for p in ev_pairs]
-                    a_names = [p[2] for p in ev_pairs]
-                    best_h = best_team_match(mh, h_names, min_score=0.72)
-                    best_a = best_team_match(ma, a_names, min_score=0.72)
-                    if best_h and best_a:
-                        for eid, hn, an in ev_pairs:
-                            if hn == best_h and an == best_a and eid:
-                                matched_events.append((str(m["id"]), slug, eid))
-                                break
+                    for m in by_slug.get(slug, []):
+                        mh = (m.get("homeTeam") or {}).get("name_en") or ""
+                        ma = (m.get("awayTeam") or {}).get("name_en") or ""
+                        h_names = [p[1] for p in ev_pairs]
+                        a_names = [p[2] for p in ev_pairs]
+                        best_h = best_team_match(mh, h_names, min_score=0.72)
+                        best_a = best_team_match(ma, a_names, min_score=0.72)
+                        if best_h and best_a:
+                            for eid, hn, an in ev_pairs:
+                                if hn == best_h and an == best_a and eid:
+                                    matched_events.append((str(m["id"]), slug, eid))
+                                    break
 
-            async def _fetch_summary(mid: str, slug: str, eid: str) -> None:
-                url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/summary?event={eid}"
-                async with sem:
+                async def _fetch_summary(mid: str, slug: str, eid: str) -> None:
+                    url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/summary?event={eid}"
+                    async with sem:
+                        try:
+                            r = await client.get(url)
+                            if r.status_code != 200:
+                                return
+                            sd = r.json()
+                            parsed = _parse_espn_summary(sd)
+                            parsed["_fetched_at"] = round(now, 1)
+                            parsed["espn_event_id"] = eid
+                            self.espn_match_summaries[mid] = parsed
+                        except Exception:
+                            pass
+
+                if matched_events:
+                    await asyncio.gather(*[_fetch_summary(mid, slug, eid) for mid, slug, eid in matched_events], return_exceptions=True)
+
+            # Optional: if ODDS_API_KEY is configured, pull Pinnacle/Betfair/EU sharp odds for all 3 main markets
+            # Self-throttled via odds_api_cache_v1.json so the free 500 credits/month tier lasts all month.
+            if odds_api_key:
+                oa_cache_file = CACHE_DIR / "odds_api_cache_v1.json"
+                oa_events: List[Dict[str, Any]] = []
+                use_oa_cache = False
+                if oa_cache_file.exists():
                     try:
-                        r = await client.get(url)
-                        if r.status_code != 200:
-                            return
-                        sd = r.json()
-                        parsed = _parse_espn_summary(sd)
-                        parsed["_fetched_at"] = round(now, 1)
-                        parsed["espn_event_id"] = eid
-                        self.espn_match_summaries[mid] = parsed
+                        oa_cached = json.loads(oa_cache_file.read_text(encoding="utf-8"))
+                        if isinstance(oa_cached, dict):
+                            oa_ttl_sec = float(oa_cached.get("ttl_hours") or 2.0) * 3600.0
+                            if (now - float(oa_cached.get("fetched_at") or 0.0)) < oa_ttl_sec:
+                                oa_events = oa_cached.get("events") or []
+                                use_oa_cache = True
                     except Exception:
                         pass
 
-            if matched_events:
-                await asyncio.gather(*[_fetch_summary(mid, slug, eid) for mid, slug, eid in matched_events], return_exceptions=True)
+                if not use_oa_cache:
+                    try:
+                        r_oa = await client.get(
+                            "https://api.the-odds-api.com/v4/sports/soccer/odds/",
+                            params={
+                                "apiKey": odds_api_key,
+                                "regions": "eu",
+                                "markets": "h2h,spreads,totals",
+                                "oddsFormat": "decimal",
+                            },
+                            timeout=14.0,
+                        )
+                        if r_oa.status_code == 200 and isinstance(r_oa.json(), list):
+                            oa_events = r_oa.json()
+                            last_cost = int(_parse_float(r_oa.headers.get("x-requests-last")) or 3)
+                            rem_cred = _parse_float(r_oa.headers.get("x-requests-remaining"))
+                            # Keep monthly usage comfortably below 500 free credits (min 2h, auto-scale by credit cost)
+                            ttl_hrs = max(2.0, round(last_cost * 1.65, 2))
+                            if rem_cred is not None and rem_cred < 45:
+                                ttl_hrs = max(ttl_hrs, 12.0)
+                            try:
+                                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                                oa_cache_file.write_text(
+                                    json.dumps(
+                                        {"fetched_at": round(now, 1), "ttl_hours": ttl_hrs, "events": oa_events},
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    ),
+                                    encoding="utf-8",
+                                )
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
 
-            # Optional: if ODDS_API_KEY is configured, pull Pinnacle/Betfair/Bet365 sharp odds
-            odds_api_key = os.environ.get("ODDS_API_KEY", "").strip()
-            if odds_api_key:
-                try:
-                    r_oa = await client.get(
-                        "https://api.the-odds-api.com/v4/sports/soccer/odds/",
-                        params={
-                            "apiKey": odds_api_key,
-                            "regions": "eu,uk",
-                            "markets": "h2h",
-                            "oddsFormat": "decimal",
-                        },
-                        timeout=12.0,
-                    )
-                    if r_oa.status_code == 200 and isinstance(r_oa.json(), list):
-                        oa_events = r_oa.json()
-                        oa_pairs = [
-                            (ev, normalize_team_name(ev.get("home_team") or ""), normalize_team_name(ev.get("away_team") or ""))
-                            for ev in oa_events
-                        ]
-                        oa_h_names = [p[1] for p in oa_pairs if p[1]]
-                        oa_a_names = [p[2] for p in oa_pairs if p[2]]
-                        for m in matches:
-                            mid_s = str(m.get("id") or "")
-                            mh = (m.get("homeTeam") or {}).get("name_en") or ""
-                            ma = (m.get("awayTeam") or {}).get("name_en") or ""
-                            bh = best_team_match(mh, oa_h_names, min_score=0.74)
-                            ba = best_team_match(ma, oa_a_names, min_score=0.74)
-                            if not (bh and ba):
-                                continue
-                            ev_hit = next((p[0] for p in oa_pairs if p[1] == bh and p[2] == ba), None)
-                            if not ev_hit:
-                                continue
-                            sharp_rows = []
-                            for bk in (ev_hit.get("bookmakers") or []):
-                                b_title = bk.get("title") or bk.get("key") or "Sharp"
-                                h2h_m = next((mk for mk in (bk.get("markets") or []) if mk.get("key") == "h2h"), None)
-                                if not h2h_m:
-                                    continue
+                if oa_events:
+                    oa_pairs = [
+                        (ev, normalize_team_name(ev.get("home_team") or ""), normalize_team_name(ev.get("away_team") or ""))
+                        for ev in oa_events
+                    ]
+                    oa_h_names = [p[1] for p in oa_pairs if p[1]]
+                    oa_a_names = [p[2] for p in oa_pairs if p[2]]
+                    sharp_priority = {"pinnacle": 0, "betfair_ex_eu": 1, "betfair": 1, "matchbook": 2, "marathonbet": 3}
+                    for m in matches:
+                        mid_s = str(m.get("id") or "")
+                        mh = (m.get("homeTeam") or {}).get("name_en") or ""
+                        ma = (m.get("awayTeam") or {}).get("name_en") or ""
+                        bh = best_team_match(mh, oa_h_names, min_score=0.74)
+                        ba = best_team_match(ma, oa_a_names, min_score=0.74)
+                        if not (bh and ba):
+                            continue
+                        ev_hit = next((p[0] for p in oa_pairs if p[1] == bh and p[2] == ba), None)
+                        if not ev_hit:
+                            continue
+                        sharp_rows: List[Tuple[int, Dict[str, Any]]] = []
+                        for bk in (ev_hit.get("bookmakers") or []):
+                            b_key = (bk.get("key") or "").lower()
+                            b_title = bk.get("title") or bk.get("key") or "Sharp"
+                            mk_by_key = {mk.get("key"): mk for mk in (bk.get("markets") or []) if mk.get("key")}
+                            row: Dict[str, Any] = {"provider": b_title, "_src": "odds_api"}
+                            has_any = False
+
+                            h2h_m = mk_by_key.get("h2h")
+                            if h2h_m:
                                 h_o = d_o = a_o = None
                                 for oc in (h2h_m.get("outcomes") or []):
                                     nm = (oc.get("name") or "").strip()
@@ -1745,19 +1789,83 @@ class FootballDataHub:
                                 if h_o and d_o and a_o:
                                     inv = [1.0 / h_o, 1.0 / d_o, 1.0 / a_o]
                                     s_inv = sum(inv)
-                                    sharp_rows.append({
-                                        "provider": b_title,
+                                    row.update({
                                         "H": round(h_o, 2), "D": round(d_o, 2), "A": round(a_o, 2),
                                         "prob_H": round((inv[0] / s_inv) * 100.0, 1),
                                         "prob_D": round((inv[1] / s_inv) * 100.0, 1),
                                         "prob_A": round((inv[2] / s_inv) * 100.0, 1),
                                     })
-                            if sharp_rows:
-                                cur_sum = self.espn_match_summaries.get(mid_s) or {"intl_odds": [], "lineups": None, "h2h": []}
-                                cur_sum["intl_odds"] = sharp_rows + (cur_sum.get("intl_odds") or [])
-                                self.espn_match_summaries[mid_s] = cur_sum
-                except Exception:
-                    pass
+                                    has_any = True
+
+                            sp_m = mk_by_key.get("spreads")
+                            if sp_m:
+                                sp_h_o = sp_a_o = sp_line_h = None
+                                for oc in (sp_m.get("outcomes") or []):
+                                    nm = (oc.get("name") or "").strip()
+                                    pr = _parse_float(oc.get("price"))
+                                    pt = _parse_float(oc.get("point"))
+                                    if not pr or pr <= 1.0 or pt is None:
+                                        continue
+                                    if normalize_team_name(nm) == bh:
+                                        sp_h_o = pr
+                                        sp_line_h = pt
+                                    elif normalize_team_name(nm) == ba:
+                                        sp_a_o = pr
+                                if sp_line_h is not None and sp_h_o and sp_a_o:
+                                    inv_sp = [1.0 / sp_h_o, 1.0 / sp_a_o]
+                                    s_sp = sum(inv_sp)
+                                    row.update({
+                                        "spread_line": round(sp_line_h, 2),
+                                        "spread_H": round(sp_h_o, 2),
+                                        "spread_A": round(sp_a_o, 2),
+                                        "prob_spread_H": round((inv_sp[0] / s_sp) * 100.0, 1),
+                                        "prob_spread_A": round((inv_sp[1] / s_sp) * 100.0, 1),
+                                    })
+                                    has_any = True
+
+                            tot_m = mk_by_key.get("totals")
+                            if tot_m:
+                                ov_o = un_o = ou_pt = None
+                                for oc in (tot_m.get("outcomes") or []):
+                                    nm = (oc.get("name") or "").strip().lower()
+                                    pr = _parse_float(oc.get("price"))
+                                    pt = _parse_float(oc.get("point"))
+                                    if not pr or pr <= 1.0 or pt is None:
+                                        continue
+                                    if nm == "over":
+                                        ov_o = pr
+                                        ou_pt = pt
+                                    elif nm == "under":
+                                        un_o = pr
+                                        if ou_pt is None:
+                                            ou_pt = pt
+                                if ou_pt is not None and ov_o and un_o:
+                                    inv_ou = [1.0 / ov_o, 1.0 / un_o]
+                                    s_ou = sum(inv_ou)
+                                    row.update({
+                                        "over_under": round(ou_pt, 2),
+                                        "over_odds": round(ov_o, 2),
+                                        "under_odds": round(un_o, 2),
+                                        "prob_over": round((inv_ou[0] / s_ou) * 100.0, 1),
+                                        "prob_under": round((inv_ou[1] / s_ou) * 100.0, 1),
+                                    })
+                                    has_any = True
+
+                            if has_any:
+                                sharp_rows.append((sharp_priority.get(b_key, 10), row))
+
+                        if sharp_rows:
+                            sharp_rows.sort(key=lambda x: x[0])
+                            oa_clean = [r for _, r in sharp_rows]
+                            cur_sum = self.espn_match_summaries.get(mid_s) or {
+                                "intl_odds": [], "lineups": None, "h2h": [], "_fetched_at": round(now, 1),
+                            }
+                            existing_non_oa = [
+                                x for x in (cur_sum.get("intl_odds") or [])
+                                if x.get("_src") != "odds_api"
+                            ]
+                            cur_sum["intl_odds"] = oa_clean + existing_non_oa
+                            self.espn_match_summaries[mid_s] = cur_sum
 
         try:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1935,14 +2043,54 @@ def _parse_espn_summary(sd: Dict[str, Any]) -> Dict[str, Any]:
         prov = (o.get("provider") or {}).get("name") or "International"
         if prov in seen_prov:
             continue
-        h_ml = (o.get("homeTeamOdds") or {}).get("moneyLine")
-        a_ml = (o.get("awayTeamOdds") or {}).get("moneyLine")
+        hto = o.get("homeTeamOdds") or {}
+        ato = o.get("awayTeamOdds") or {}
+        h_ml = hto.get("moneyLine")
+        a_ml = ato.get("moneyLine")
         d_ml = (o.get("drawOdds") or {}).get("moneyLine")
         h_dec = american_to_decimal(h_ml)
         a_dec = american_to_decimal(a_ml)
         d_dec = american_to_decimal(d_ml)
+
+        # Totals (Over/Under) line & devigged sharp probabilities
         ou_line = _parse_float(o.get("overUnder"))
-        if h_dec or a_dec or ou_line:
+        over_dec = american_to_decimal(o.get("overOdds"))
+        under_dec = american_to_decimal(o.get("underOdds"))
+        tot_obj = o.get("total") if isinstance(o.get("total"), dict) else {}
+        if over_dec is None and isinstance(tot_obj.get("over"), dict):
+            ov_c = tot_obj["over"].get("close") or tot_obj["over"].get("open") or {}
+            over_dec = american_to_decimal(ov_c.get("odds"))
+            if ou_line is None:
+                ou_line = _parse_float(str(ov_c.get("line") or "").lstrip("oOuU"))
+        if under_dec is None and isinstance(tot_obj.get("under"), dict):
+            un_c = tot_obj["under"].get("close") or tot_obj["under"].get("open") or {}
+            under_dec = american_to_decimal(un_c.get("odds"))
+
+        # Spread (Asian Handicap) line from home perspective & devigged probabilities
+        sp_line: Optional[float] = None
+        sp_h_dec: Optional[float] = None
+        sp_a_dec: Optional[float] = None
+        ps_obj = o.get("pointSpread") if isinstance(o.get("pointSpread"), dict) else {}
+        if isinstance(ps_obj.get("home"), dict) and isinstance(ps_obj.get("away"), dict):
+            psh = ps_obj["home"].get("close") or ps_obj["home"].get("open") or {}
+            psa = ps_obj["away"].get("close") or ps_obj["away"].get("open") or {}
+            sp_line = _parse_float(psh.get("line"))
+            sp_h_dec = american_to_decimal(psh.get("odds"))
+            sp_a_dec = american_to_decimal(psa.get("odds"))
+        if sp_line is None:
+            sp_raw = _parse_float(o.get("spread"))
+            if sp_raw is not None:
+                sp_line = sp_raw
+                if hto.get("favorite") is True and sp_line > 0:
+                    sp_line = -sp_line
+                elif ato.get("favorite") is True and sp_line < 0:
+                    sp_line = abs(sp_line)
+        if sp_h_dec is None:
+            sp_h_dec = american_to_decimal(hto.get("spreadOdds"))
+        if sp_a_dec is None:
+            sp_a_dec = american_to_decimal(ato.get("spreadOdds"))
+
+        if h_dec or a_dec or ou_line is not None or sp_line is not None:
             entry: Dict[str, Any] = {
                 "provider": prov,
                 "H": h_dec,
@@ -1956,6 +2104,21 @@ def _parse_espn_summary(sd: Dict[str, Any]) -> Dict[str, Any]:
                 entry["prob_H"] = round((inv[0] / s) * 100.0, 1)
                 entry["prob_D"] = round((inv[1] / s) * 100.0, 1)
                 entry["prob_A"] = round((inv[2] / s) * 100.0, 1)
+            if ou_line is not None and over_dec and under_dec and over_dec > 1.0 and under_dec > 1.0:
+                inv_ou = [1.0 / over_dec, 1.0 / under_dec]
+                s_ou = sum(inv_ou)
+                entry["over_odds"] = over_dec
+                entry["under_odds"] = under_dec
+                entry["prob_over"] = round((inv_ou[0] / s_ou) * 100.0, 1)
+                entry["prob_under"] = round((inv_ou[1] / s_ou) * 100.0, 1)
+            if sp_line is not None and sp_h_dec and sp_a_dec and sp_h_dec > 1.0 and sp_a_dec > 1.0:
+                inv_sp = [1.0 / sp_h_dec, 1.0 / sp_a_dec]
+                s_sp = sum(inv_sp)
+                entry["spread_line"] = round(sp_line, 2)
+                entry["spread_H"] = sp_h_dec
+                entry["spread_A"] = sp_a_dec
+                entry["prob_spread_H"] = round((inv_sp[0] / s_sp) * 100.0, 1)
+                entry["prob_spread_A"] = round((inv_sp[1] / s_sp) * 100.0, 1)
             intl_odds.append(entry)
             seen_prov.add(prov)
 

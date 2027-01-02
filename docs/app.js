@@ -513,6 +513,7 @@ async function showTopPicks() {
               ${state.picksTab === "mode_c" && p.suggested_units > 0 ? `<span class="tag mono">1/5 Kelly ${Number(p.suggested_units).toFixed(1)}u (${fmtStakeHkd(p.suggested_units)})</span>` : ""}
               ${p.lock_status === "LOCKED_FINAL" ? `<span class="tag tag-accent">${p.lineup_confirmed ? "已確認正選" : "臨場已鎖定"}</span>` : (p.lock_status === "EARLY_WATCH" ? `<span class="tag">${fmtLockCountdown(p, nowMs)}</span>` : "")}
               ${p.sharp_edge_pct !== null && p.sharp_edge_pct !== undefined && Number(p.sharp_edge_pct) >= 1.0 ? `<span class="tag tag-seal mono">銳盤錯價 +${Number(p.sharp_edge_pct).toFixed(1)}%</span>` : ""}
+              ${p.pred_clv_pct !== null && p.pred_clv_pct !== undefined && Number(p.pred_clv_pct) >= 0.8 ? `<span class="tag tag-seal mono">預測跌水 +${Number(p.pred_clv_pct).toFixed(1)}%</span>` : ""}
               ${p.all_factor && p.all_factor.score !== null && p.all_factor.score !== undefined ? `<span class="tag tag-seal mono">綜合 ${p.all_factor.score}</span>` : ""}
               ${p.sniper_tier?.news_risk ? `<span class="quiet-flag is-danger"><span class="status-dot is-danger" aria-hidden="true"></span>新聞警號</span>` : ""}
               ${p.key_absence_risk ? `<span class="quiet-flag is-danger">主力缺陣</span>` : ""}

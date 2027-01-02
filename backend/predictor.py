@@ -39,6 +39,7 @@ MAX_HALF_GOALS = 5
 MAX_CORNERS = 26
 MODEL_CACHE_PATH = CACHE_DIR / "ml_ensemble_v9.npz"
 MODEL_META_PATH = CACHE_DIR / "ml_ensemble_v9.json"
+CLV_CACHE_PATH = CACHE_DIR / "clv_steam_v1.npz"
 
 FEATURE_NAMES = (
     "elo_diff", "ppg3_diff", "ppg5_diff", "ppg10_diff", "sos_ppg5_diff",
@@ -931,7 +932,7 @@ def evaluate_hilo_dist(pmf: np.ndarray, cond: str, side: str, odds: float) -> Di
 
 
 def corner_nbinom_pmf(mu: float, overdisp: float = 0.06) -> np.ndarray:
-    mu = float(np.clip(mu, 4.5, 17.5))
+    mu = float(np.clip(mu, 2.0, 17.5))
     var = mu + overdisp * (mu ** 2)
     p = mu / var
     r = (mu * mu) / (var - mu)
@@ -942,13 +943,13 @@ def corner_nbinom_pmf(mu: float, overdisp: float = 0.06) -> np.ndarray:
     return pmf
 
 
-def infer_corner_mean_from_line(line_val: float, p_over: float) -> float:
+def infer_corner_mean_from_line(line_val: float, p_over: float, lo: float = 2.0, hi: float = 16.5) -> float:
     def obj(mu: float) -> float:
         pmf = corner_nbinom_pmf(mu)
         ks = np.arange(len(pmf))
         po = float(np.sum(pmf[ks > line_val])) + 0.5 * float(np.sum(pmf[ks == line_val]))
         return (po - p_over) ** 2
-    res = minimize_scalar(obj, bounds=(5.5, 16.5), method="bounded")
+    res = minimize_scalar(obj, bounds=(lo, hi), method="bounded")
     return float(res.x)
 
 
@@ -1521,8 +1522,101 @@ class FootballPredictorEngine:
         # Corner Total ML Regressor
         self.corn_reg: Optional[RidgeRegressorNP] = None
 
+        # CLV Steam Predictor (3-class Ridge predicting P_close - P_open, independent <1s cache)
+        self.clv_scaler: Optional[StandardScalerNP] = None
+        self.clv_models: Optional[List[RidgeRegressorNP]] = None
+
         self.metrics: Dict[str, Any] = {}
         self._ready = False
+
+    def _ensure_clv_model(self, X_rows: List[np.ndarray], sample_matches: List[Dict[str, Any]]) -> None:
+        """Load or train lightweight 3-class Ridge CLV Steam Predictor (<1s) predicting P_close - P_open."""
+        n_total = len(sample_matches)
+        if CLV_CACHE_PATH.exists():
+            try:
+                d = np.load(CLV_CACHE_PATH)
+                mean_v = d["mean"]
+                std_v = d["std"]
+                W_v = d["W"]
+                b_v = d["b"]
+                n_cached = int(d["n_total"][0]) if "n_total" in d else 0
+                if (
+                    mean_v.shape[0] == len(FEATURE_NAMES)
+                    and W_v.shape == (3, len(FEATURE_NAMES))
+                    and abs(n_cached - n_total) <= 600
+                ):
+                    self.clv_scaler = StandardScalerNP(mean_v, std_v)
+                    mods: List[RidgeRegressorNP] = []
+                    for c in range(3):
+                        rm = RidgeRegressorNP(l2=300.0)
+                        rm.w = W_v[c]
+                        rm.b = float(b_v[c])
+                        mods.append(rm)
+                    self.clv_models = mods
+                    return
+            except Exception:
+                pass
+
+        if len(X_rows) < 500 or len(X_rows) != n_total:
+            return
+
+        idx_valid: List[int] = []
+        open_rows: List[Tuple[float, float, float]] = []
+        close_rows: List[Tuple[float, float, float]] = []
+        for idx, m in enumerate(sample_matches):
+            oh = m.get("p_oh") or m.get("avg_oh") or m.get("oh")
+            od = m.get("p_od") or m.get("avg_od") or m.get("od")
+            oa = m.get("p_oa") or m.get("avg_oa") or m.get("oa")
+            ch, cd, ca = m.get("cl_oh"), m.get("cl_od"), m.get("cl_oa")
+            if not (oh and od and oa and ch and cd and ca):
+                continue
+            oh_f, od_f, oa_f = float(oh), float(od), float(oa)
+            ch_f, cd_f, ca_f = float(ch), float(cd), float(ca)
+            if min(oh_f, od_f, oa_f, ch_f, cd_f, ca_f) <= 1.0:
+                continue
+            idx_valid.append(idx)
+            open_rows.append((oh_f, od_f, oa_f))
+            close_rows.append((ch_f, cd_f, ca_f))
+
+        if len(idx_valid) < 500:
+            return
+
+        def _vec_power_devig(odds_arr: np.ndarray) -> np.ndarray:
+            raw = 1.0 / odds_arr
+            lo = np.ones((len(raw), 1), dtype=float)
+            hi = np.full((len(raw), 1), 3.0, dtype=float)
+            for _ in range(18):
+                mid = 0.5 * (lo + hi)
+                s_mid = np.sum(raw ** mid, axis=1, keepdims=True)
+                lo = np.where(s_mid > 1.0, mid, lo)
+                hi = np.where(s_mid > 1.0, hi, mid)
+            k = 0.5 * (lo + hi)
+            p = raw ** k
+            return p / np.sum(p, axis=1, keepdims=True)
+
+        PO = _vec_power_devig(np.array(open_rows, dtype=float))
+        PC = _vec_power_devig(np.array(close_rows, dtype=float))
+        Xc = np.vstack([X_rows[i] for i in idx_valid])
+        Yc = np.clip(PC - PO, -0.18, 0.18)
+        tw = np.exp(np.linspace(-0.85, 0.0, len(Xc)))
+        sc = StandardScalerNP()
+        Xc_s = sc.fit_transform(Xc)
+        mods = [RidgeRegressorNP(l2=300.0).fit(Xc_s, Yc[:, c], tw) for c in range(3)]
+        self.clv_scaler = sc
+        self.clv_models = mods
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            np.savez(
+                CLV_CACHE_PATH,
+                mean=sc.mean,
+                std=sc.std,
+                W=np.vstack([rm.w for rm in mods]),
+                b=np.array([rm.b for rm in mods], dtype=float),
+                n_total=np.array([n_total], dtype=np.int64),
+                n_clv=np.array([len(Xc)], dtype=np.int64),
+            )
+        except Exception:
+            pass
 
     def _build_espn_history_state(self) -> None:
         """Phase C: Build chronological Elo/Pi/attack/defense state from ESPN 2-season Asian/Middle East matches."""
@@ -1618,6 +1712,7 @@ class FootballPredictorEngine:
                 ):
                     self._load_weights(np.load(MODEL_CACHE_PATH), meta)
                     self._load_calibrators_from_report(load_calibration_v9())
+                    self._ensure_clv_model(X_rows, sample_matches)
                     self.metrics["espn_teams_tracked"] = len(self.hub.espn_standings) + len(self.hub.espn_womens_standings)
                     self.metrics["espn_history_matches"] = len(self.hub.espn_historical_matches)
                     self._ready = True
@@ -2016,6 +2111,7 @@ class FootballPredictorEngine:
         }
 
         self._save_weights(n_samples)
+        self._ensure_clv_model(X_rows, sample_matches)
         self._ready = True
         return self.metrics
 
@@ -2400,6 +2496,7 @@ class FootballPredictorEngine:
         # Run 7-Model Regime-Specialized Stacking Ensemble (incl. Model 7 Residual Logit-Offset)
         ml_1x2 = ml_o25 = ml_btts = ml_ht = ml_corn_pred = ml_fhl_o15 = None
         feats_full_live = None
+        pred_clv_hda: Optional[Dict[str, float]] = None
         is_fav_regime = max(mp_h, mp_a) >= FAV_REGIME_THRESHOLD
         regime_label = "強弱熱門模型" if is_fav_regime else "焦灼均勢模型"
         consensus_info = {
@@ -2523,6 +2620,14 @@ class FootballPredictorEngine:
             if self.corn_reg and self.state.corner_matches[h_hist] >= 3 and self.state.corner_matches[a_hist] >= 3:
                 ml_corn_pred = float(np.clip(self.corn_reg.predict(feats_full)[0], 6.5, 14.5))
 
+            if self.clv_scaler is not None and self.clv_models is not None and len(self.clv_models) == 3:
+                f_clv = self.clv_scaler.transform(raw_feats.reshape(1, -1))
+                pred_clv_hda = {
+                    "H": round(float(np.clip(self.clv_models[0].predict(f_clv)[0] * 100.0, -8.0, 8.0)), 2),
+                    "D": round(float(np.clip(self.clv_models[1].predict(f_clv)[0] * 100.0, -8.0, 8.0)), 2),
+                    "A": round(float(np.clip(self.clv_models[2].predict(f_clv)[0] * 100.0, -8.0, 8.0)), 2),
+                }
+
         if data_level == "full_ml" and ml_1x2 is not None:
             final_h = 0.72 * ml_1x2[0] + 0.10 * sp_h + 0.18 * mp_h
             final_d = 0.72 * ml_1x2[1] + 0.10 * sp_d + 0.18 * mp_d
@@ -2556,10 +2661,10 @@ class FootballPredictorEngine:
             final_o25 = float(np.sum(mkt_mat[(i_idx + j_idx) > 2.5]))
             blend_lh, blend_la = mkt_lh, mkt_la
 
-        # v9+ Multi-Provider Sharp Consensus across all available international bookmakers
+        # v9+ Multi-Provider Sharp Consensus across all 3 main markets (HAD + HDC spreads + HIL totals)
         espn_sum = self.hub.espn_match_summaries.get(str(match.get("id") or "")) or {}
         intl_odds_list = espn_sum.get("intl_odds") or []
-        intl_comparison = None
+        intl_comparison: Optional[Dict[str, Any]] = None
         intl_p_h = intl_p_d = intl_p_a = None
         valid_io = [
             it for it in intl_odds_list
@@ -2593,6 +2698,58 @@ class FootballPredictorEngine:
                 "intl_ev_D": round((intl_p_d * hk_od - 1.0) * 100.0, 1) if hk_od > 1.0 else None,
                 "intl_ev_A": round((intl_p_a * hk_oa - 1.0) * 100.0, 1) if hk_oa > 1.0 else None,
             }
+
+        # Aggregate external sharp Totals (HIL) consensus
+        valid_ou = [
+            it for it in intl_odds_list
+            if it.get("over_under") is not None and it.get("prob_over") is not None and it.get("prob_under") is not None
+        ]
+        if valid_ou:
+            ou_lines_s = sorted(float(it["over_under"]) for it in valid_ou)
+            med_ou_line = ou_lines_s[len(ou_lines_s) // 2]
+            ou_same = [it for it in valid_ou if abs(float(it["over_under"]) - med_ou_line) <= 0.05]
+            if ou_same:
+                ovs = sorted(float(it["prob_over"]) / 100.0 for it in ou_same)
+                uns = sorted(float(it["prob_under"]) / 100.0 for it in ou_same)
+                mi = len(ou_same) // 2
+                tot_ou = max(ovs[mi] + uns[mi], 1e-6)
+                if intl_comparison is None:
+                    p_lbl = f"多莊家共識({len(ou_same)})" if len(ou_same) >= 2 else ou_same[0]["provider"]
+                    intl_comparison = {"provider": p_lbl, "provider_count": len(ou_same)}
+                intl_comparison.update({
+                    "over_under": round(med_ou_line, 2),
+                    "over_odds": ou_same[0].get("over_odds"),
+                    "under_odds": ou_same[0].get("under_odds"),
+                    "prob_over": round((ovs[mi] / tot_ou) * 100.0, 1),
+                    "prob_under": round((uns[mi] / tot_ou) * 100.0, 1),
+                    "ou_provider_count": len(ou_same),
+                })
+
+        # Aggregate external sharp Asian Handicap / Spreads (HDC) consensus
+        valid_sp = [
+            it for it in intl_odds_list
+            if it.get("spread_line") is not None and it.get("prob_spread_H") is not None and it.get("prob_spread_A") is not None
+        ]
+        if valid_sp:
+            sp_lines_s = sorted(float(it["spread_line"]) for it in valid_sp)
+            med_sp_line = sp_lines_s[len(sp_lines_s) // 2]
+            sp_same = [it for it in valid_sp if abs(float(it["spread_line"]) - med_sp_line) <= 0.05]
+            if sp_same:
+                shs = sorted(float(it["prob_spread_H"]) / 100.0 for it in sp_same)
+                sas = sorted(float(it["prob_spread_A"]) / 100.0 for it in sp_same)
+                mi = len(sp_same) // 2
+                tot_sp = max(shs[mi] + sas[mi], 1e-6)
+                if intl_comparison is None:
+                    p_lbl = f"多莊家共識({len(sp_same)})" if len(sp_same) >= 2 else sp_same[0]["provider"]
+                    intl_comparison = {"provider": p_lbl, "provider_count": len(sp_same)}
+                intl_comparison.update({
+                    "spread_line": round(med_sp_line, 2),
+                    "spread_H": sp_same[0].get("spread_H"),
+                    "spread_A": sp_same[0].get("spread_A"),
+                    "prob_spread_H": round((shs[mi] / tot_sp) * 100.0, 1),
+                    "prob_spread_A": round((sas[mi] / tot_sp) * 100.0, 1),
+                    "sp_provider_count": len(sp_same),
+                })
         if intl_p_h is not None and intl_p_d is not None and intl_p_a is not None:
             # v9: Blend 22% international sharp consensus into final 1X2 probabilities
             final_h = 0.78 * final_h + 0.22 * intl_p_h
@@ -2833,18 +2990,18 @@ class FootballPredictorEngine:
         fch_lines = odds.get("FCH") or []
         mkt_ht_corn_mu = None
         if fch_lines:
-            main_fch = fch_lines[0]
+            main_fch = next((x for x in fch_lines if x.get("main")), fch_lines[0])
             fc_vals = parse_line_condition(main_fch["condition"])
             if fc_vals:
                 p_fc_over = devig_odds([main_fch["H"], main_fch["L"]])[0]
-                mkt_ht_corn_mu = infer_corner_mean_from_line(sum(fc_vals) / len(fc_vals), p_fc_over)
+                mkt_ht_corn_mu = infer_corner_mean_from_line(sum(fc_vals) / len(fc_vals), p_fc_over, lo=2.0, hi=9.5)
         # Real football split: ~43.5% of corners occur in 1st half (~56.5% in 2nd half due to chasing & stoppage time)
         stat_ht_corn_mu = exp_corners * 0.435 * tactical_matchup["ht_corn_mult"]
         if mkt_ht_corn_mu is not None:
             exp_ht_corners = 0.25 * stat_ht_corn_mu + 0.75 * mkt_ht_corn_mu
         else:
             exp_ht_corners = stat_ht_corn_mu
-        exp_ht_corners = round(float(np.clip(exp_ht_corners, 2.8, 7.8)), 2)
+        exp_ht_corners = round(float(np.clip(exp_ht_corners, 2.2, 7.8)), 2)
         ht_corn_pmf = corner_nbinom_pmf(exp_ht_corners)
 
         # Evaluate All 7 Markets (with PAV Isotonic Calibration & Backtest Gating)
@@ -3032,7 +3189,7 @@ class FootballPredictorEngine:
                 res = evaluate_hilo_dist(ht_corn_pmf, cond, side, od)
                 raw_eff = res["eff_win_prob"] / 100.0
                 mkt_fp = (fch_mkt_pair[0] if side == "H" else fch_mkt_pair[1]) if fch_mkt_pair else None
-                cal_eff = self._shrink_disagreement(self._calibrate_prob("CHL", raw_eff), mkt_fp)
+                cal_eff = self._shrink_disagreement(raw_eff, mkt_fp)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
                 dir_gap_ht = ((exp_ht_corners - fc_line_mid) if side == "H" else (fc_line_mid - exp_ht_corners)) if fc_line_mid is not None else 0.0
@@ -3110,7 +3267,17 @@ class FootballPredictorEngine:
         if not practical:
             practical = [c for c in candidates if 1.25 <= c["odds"] <= 4.80 and c["prob"] >= 28.0] or candidates
 
-        # Profit-First Base Score + All-Factor Decision Engine (9 dimensions)
+        # Attach predicted CLV (P_close - P_open in pct pts) to all qualifying candidates
+        if pred_clv_hda:
+            for c_item in candidates:
+                mk_ci = c_item.get("market") or ""
+                sd_ci = c_item.get("code") or c_item.get("side") or ""
+                if mk_ci in ("HAD", "FHA") and sd_ci in ("H", "D", "A"):
+                    c_item["pred_clv_pct"] = pred_clv_hda[sd_ci]
+                elif mk_ci == "HDC" and sd_ci in ("H", "A"):
+                    c_item["pred_clv_pct"] = pred_clv_hda[sd_ci]
+
+        # Profit-First Base Score + CLV Front-Run + Golden Band (1.72-2.15) + All-Factor Decision Engine
         ev_cap_hi = 15.0 if data_level == "full_ml" else 8.0
 
         def _base_score(c: Dict[str, Any]) -> float:
@@ -3120,8 +3287,17 @@ class FootballPredictorEngine:
             in_core = _is_core_value(c)
             in_dog = _is_underdog_value(c)
             band_bonus = 6.0 if in_dog else (5.0 if in_core else -6.0)
+            # Proven live-ledger Golden Band (1.72-2.15) stability bonus on low-vig core markets
+            golden_bonus = (
+                3.0
+                if (c["market"] in ("HDC", "HIL", "FHL") and 1.72 <= c["odds"] <= 2.15 and c["ev"] >= 3.5)
+                else 0.0
+            )
+            # CLV Steam Predictor: front-run predicted sharp inflow, penalize predicted adverse drift
+            clv_p = c.get("pred_clv_pct")
+            clv_bonus = 3.5 if (clv_p is not None and clv_p >= 0.8) else (-4.0 if (clv_p is not None and clv_p <= -1.0) else 0.0)
             sl_bonus = 7.0 if (sl_side and c["market"] in ("HAD", "HDC") and (c.get("code") or c.get("side")) == sl_side) else 0.0
-            return (ev_clamped * 2.45) + (c["prob"] * 0.30) + main_bonus + band_bonus + sl_bonus
+            return (ev_clamped * 2.45) + (c["prob"] * 0.30) + main_bonus + band_bonus + golden_bonus + clv_bonus + sl_bonus
 
         raw_best = max(practical, key=_base_score) if practical else None
         scored_practical: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
@@ -3249,14 +3425,7 @@ class FootballPredictorEngine:
                             bp_vig_pct = round((1.0 / v1 + 1.0 / v2 - 1.0) * 100.0, 1)
                         break
             if intl_comparison:
-                if mk_b == "HAD" and sd_b in ("H", "D", "A"):
-                    ev_k = intl_comparison.get(f"intl_ev_{sd_b}")
-                    if ev_k is not None:
-                        bp_sharp_edge_pct = float(ev_k)
-                elif mk_b == "HDC" and sd_b in ("H", "A"):
-                    ed_k = intl_comparison.get(f"hkjc_edge_{sd_b}")
-                    if ed_k is not None:
-                        bp_sharp_edge_pct = float(ed_k)
+                bp_sharp_edge_pct = self._calc_sharp_edge_for_pick(best_pick, intl_comparison)
             best_pick["market_vig_pct"] = bp_vig_pct
             best_pick["sharp_edge_pct"] = bp_sharp_edge_pct
 
@@ -3439,6 +3608,7 @@ class FootballPredictorEngine:
         matches: List[Dict[str, Any]],
         odds_movements: Optional[Dict[str, Dict[str, Any]]] = None,
         now_ts: Optional[float] = None,
+        precomputed_analyses: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         now = time.time() if now_ts is None else now_ts
         upcoming = [
@@ -3450,22 +3620,52 @@ class FootballPredictorEngine:
 
         for m in upcoming:
             try:
-                om = odds_movements.get(m["id"]) if odds_movements else None
-                an = self.analyze_match(m, odds_movement=om)
+                if precomputed_analyses and m["id"] in precomputed_analyses:
+                    an = precomputed_analyses[m["id"]]
+                else:
+                    om = odds_movements.get(m["id"]) if odds_movements else None
+                    an = self.analyze_match(m, odds_movement=om)
                 if not an["consensus"]["stable"] or an["sniper_tier"]["tier"] == "NO_BET":
                     continue
                 cov = an["data_coverage"]["level"]
                 tier_bonus = 10.0 if an["sniper_tier"]["tier"] == "S" else 0.0
-                cov_w = (18.0 if cov == "full_ml" else (6.0 if cov == "espn_stats" else -10.0)) + tier_bonus
+                cov_w = (18.0 if cov == "full_ml" else (6.0 if cov in ("espn_history", "espn_stats") else -10.0)) + tier_bonus
+                has_news_risk = bool(an["sniper_tier"].get("news_risk"))
 
+                # Strictly scoped to the user's 7 target markets (always include best_pick incl. split-ball lines)
                 all_opts = (
                     an["markets"]["HAD"]["options"]
+                    + an["markets"]["FHA"]["options"]
                     + [x for x in an["markets"]["HDC"]["options"] if x.get("main")]
                     + [x for x in an["markets"]["HIL"]["options"] if x.get("main")]
-                    + [x for x in an["markets"]["CHL"]["options"] if x.get("main") and an["data_coverage"]["has_corner_history"]]
+                    + [x for x in an["markets"]["FHL"]["options"] if x.get("main")]
+                    + [x for x in an["markets"]["CHL"]["options"] if x.get("main") and x.get("has_corn_depth")]
+                    + [x for x in an["markets"]["FCH"]["options"] if x.get("main") and x.get("has_corn_depth")]
                 )
+                bp_m = (an.get("summary") or {}).get("best_pick")
+                if bp_m and bp_m.get("market") in ("HAD", "FHA", "HDC", "HIL", "FHL", "CHL", "FCH"):
+                    if bp_m.get("market") not in ("CHL", "FCH") or bp_m.get("has_corn_depth"):
+                        seen_keys = {(o.get("market"), o.get("selection")) for o in all_opts}
+                        if (bp_m.get("market"), bp_m.get("selection")) not in seen_keys:
+                            all_opts.append(bp_m)
                 if not all_opts:
                     continue
+
+                # Strict +EV Value Double candidate (1.72-2.15 Golden Band, EV >= +3.5%, zero news risk)
+                double_leg = None
+                if not has_news_risk and cov != "market_model":
+                    dbl_cands = [
+                        o for o in all_opts
+                        if 1.72 <= o["odds"] <= 2.15
+                        and o["prob"] >= 48.0
+                        and o["ev"] >= (4.5 if o.get("market") in ("CHL", "FCH") else 3.5)
+                        and float(o.get("pred_clv_pct") or 0.0) > -1.0
+                    ]
+                    if dbl_cands:
+                        double_leg = max(
+                            dbl_cands,
+                            key=lambda o: o["ev"] * 2.5 + o["prob"] * 0.4 + (4.0 if float(o.get("pred_clv_pct") or 0.0) >= 0.8 else 0.0),
+                        )
 
                 safe_cands = [o for o in all_opts if 1.32 <= o["odds"] <= 2.15 and o["prob"] >= 54.0 and o["ev"] >= -6.5]
                 safe_leg = max(safe_cands, key=lambda o: o["prob"] * 0.9 + o["ev"] * 1.8) if safe_cands else None
@@ -3482,7 +3682,7 @@ class FootballPredictorEngine:
                     "consensus_label": an["consensus"]["label"],
                     "confidence_pct": an["summary"]["confidence_pct"],
                     "top_reason": an["summary"]["reasons"][0] if an["summary"]["reasons"] else "",
-                    "cov_w": cov_w, "safe_leg": safe_leg, "val_leg": val_leg,
+                    "cov_w": cov_w, "double_leg": double_leg, "safe_leg": safe_leg, "val_leg": val_leg,
                 })
             except Exception:
                 continue
@@ -3514,13 +3714,33 @@ class FootballPredictorEngine:
             }
 
         tickets: List[Dict[str, Any]] = []
+        dbl_ranked = sorted(
+            [x for x in analyzed_legs if x["double_leg"]],
+            key=lambda x: (
+                x["double_leg"]["ev"] * 2.6
+                + x["double_leg"]["prob"] * 0.45
+                + (4.0 if float(x["double_leg"].get("pred_clv_pct") or 0.0) >= 0.8 else 0.0)
+                + x["cov_w"]
+            ),
+            reverse=True,
+        )
+        t0 = _make_ticket(
+            "value_double_2x1",
+            "+EV 雙倍盈利 2 串 1 (Value Double)",
+            "嚴選兩場零新聞風險、賠率落喺 1.72-2.15 實戰黃金帶且單場正 EV >= +3.5% 嘅最高值搏關次，複利放大正期望值。",
+            "黃金帶 +EV",
+            [(x, x["double_leg"]) for x in dbl_ranked[:2]],
+        )
+        if t0 and t0["combined_ev"] >= 5.0:
+            tickets.append(t0)
+
         safe_ranked = sorted([x for x in analyzed_legs if x["safe_leg"]], key=lambda x: x["safe_leg"]["prob"] * 1.1 + x["safe_leg"]["ev"] * 1.4 + x["cov_w"], reverse=True)
-        t1 = _make_ticket("safe_2x1", "穩陣精選 2 串 1", "嚴選兩場 6 模型高度一致、勝率最高嘅主流穩膽，追求穩定命中。", "最高勝率", [(x, x["safe_leg"]) for x in safe_ranked[:2]])
+        t1 = _make_ticket("safe_2x1", "穩陣精選 2 串 1", "嚴選兩場模型高度一致、勝率最高嘅主流穩膽，追求穩定命中。", "最高勝率", [(x, x["safe_leg"]) for x in safe_ranked[:2]])
         if t1:
             tickets.append(t1)
 
         bal_ranked = sorted([x for x in analyzed_legs if x["val_leg"]], key=lambda x: x["val_leg"]["prob"] * 0.75 + x["val_leg"]["ev"] * 2.1 + x["cov_w"], reverse=True)
-        t2 = _make_ticket("balanced_3x1", "平衡重心 3 串 1", "三場唔同賽事主流盤口組合，兼顧過關命中率同正值搏回報。", "攻守平衡", [(x, x["val_leg"]) for x in bal_ranked[:3]])
+        t2 = _make_ticket("balanced_3x1", "平衡重心 3 串 1", "三場唔同賽事指定 7 盤口組合，兼顧過關命中率同正值搏回報。", "攻守平衡", [(x, x["val_leg"]) for x in bal_ranked[:3]])
         if t2:
             tickets.append(t2)
 
@@ -3535,6 +3755,50 @@ class FootballPredictorEngine:
                 tickets.append(t3)
 
         return {"total_scanned": len(upcoming), "stable_matches_found": len(analyzed_legs), "parlays": tickets}
+
+    @staticmethod
+    def _calc_sharp_edge_for_pick(
+        pick: Dict[str, Any], intl_comparison: Optional[Dict[str, Any]]
+    ) -> Optional[float]:
+        """Compute HKJC vs external sharp bookmaker edge% across HAD, HDC (spreads), and HIL (totals)."""
+        if not pick or not intl_comparison:
+            return None
+        mk = (pick.get("market") or "").upper()
+        sd = pick.get("code") or pick.get("side") or ""
+        od = float(pick.get("odds") or 0.0)
+        if od <= 1.0:
+            return None
+        if mk == "HAD" and sd in ("H", "D", "A"):
+            ev_k = intl_comparison.get(f"intl_ev_{sd}")
+            return float(ev_k) if ev_k is not None else None
+        if mk == "HIL" and sd in ("H", "L"):
+            ext_ou = intl_comparison.get("over_under")
+            p_ov = intl_comparison.get("prob_over")
+            p_un = intl_comparison.get("prob_under")
+            if ext_ou is not None and p_ov is not None and p_un is not None:
+                ln_vals = parse_line_condition(str(pick.get("line") or ""))
+                if ln_vals:
+                    ln_mid = sum(ln_vals) / len(ln_vals)
+                    if abs(ln_mid - float(ext_ou)) <= 0.10:
+                        ip = (float(p_ov) if sd == "H" else float(p_un)) / 100.0
+                        push_p = float(pick.get("push_prob") or 0.0) / 100.0
+                        return round(((ip * (1.0 - push_p)) * od + push_p - 1.0) * 100.0, 1)
+            return None
+        if mk == "HDC" and sd in ("H", "A"):
+            ext_sp = intl_comparison.get("spread_line")
+            p_sh = intl_comparison.get("prob_spread_H")
+            p_sa = intl_comparison.get("prob_spread_A")
+            if ext_sp is not None and p_sh is not None and p_sa is not None:
+                ln_vals = parse_line_condition(str(pick.get("line") or ""))
+                if ln_vals:
+                    ln_mid = sum(ln_vals) / len(ln_vals)
+                    if abs(ln_mid - float(ext_sp)) <= 0.10:
+                        ip = (float(p_sh) if sd == "H" else float(p_sa)) / 100.0
+                        push_p = float(pick.get("push_prob") or 0.0) / 100.0
+                        return round(((ip * (1.0 - push_p)) * od + push_p - 1.0) * 100.0, 1)
+            ed_k = intl_comparison.get(f"hkjc_edge_{sd}")
+            return float(ed_k) if ed_k is not None else None
+        return None
 
     def _classify_sniper_tier(
         self,
@@ -3651,10 +3915,15 @@ class FootballPredictorEngine:
             else ("UNDERDOG_VALUE" if (is_underdog_band and prob < 48.0) else "CORE_VALUE")
         )
 
+        pred_clv = best_pick.get("pred_clv_pct")
+        clv_steam_confirmed = bool(pred_clv is not None and float(pred_clv) >= 0.8)
+        clv_drift_warn = bool(pred_clv is not None and float(pred_clv) <= -1.0)
+
         # S-Tier: Sharp Lead Steam, High-EV Underdog Value, or Core Golden Band with full consensus
         is_s_tier = (
             mk_allowed
             and not news_risk
+            and not clv_drift_warn
             and lg_tier != "C"
             and data_level == "full_ml"
             and consensus.get("agreement", 0) >= max(tot_models - 1, 1)
@@ -3668,7 +3937,7 @@ class FootballPredictorEngine:
                     and float(consensus.get("spread_pct", 99.0)) <= 8.5
                     and (
                         (prob >= 56.0 and ev >= min_ev_s)
-                        or (prob >= 52.0 and ev >= (min_ev_s + 1.0) and (support_steam or sharp_confirmed))
+                        or (prob >= 52.0 and ev >= (min_ev_s + 1.0) and (support_steam or sharp_confirmed or clv_steam_confirmed))
                     )
                 )
             )
@@ -3678,6 +3947,8 @@ class FootballPredictorEngine:
                 steam_txt = "外圍銳盤領先急跌水而馬會尚未跟水（慢盤錯價）"
             elif sharp_confirmed:
                 steam_txt = f"並獲外圍銳盤錯價確認（+{sharp_edge_pct:.1f}%）"
+            elif clv_steam_confirmed:
+                steam_txt = f"並獲 CLV 模型預測開波前資金流入（+{float(pred_clv):.1f}%）"
             elif value_profile == "UNDERDOG_VALUE":
                 steam_txt = "屬歷史樣本外雙正回報冷門價值區間（配 1/5 Kelly 小注）"
             elif support_steam:
@@ -3691,6 +3962,7 @@ class FootballPredictorEngine:
                 "sharp_lead_steam": sharp_lead_hit,
                 "adverse_drift": False, "news_risk": False,
                 "sharp_confirmed": sharp_confirmed,
+                "clv_steam_confirmed": clv_steam_confirmed,
                 "value_profile": value_profile,
             }
 
@@ -3701,7 +3973,9 @@ class FootballPredictorEngine:
                 "reason": f"未達盈利門檻（主流盤需 1.72–2.85 且 EV >= +{min_ev_a:.1f}%，或冷門價值盤 2.40–4.20 且 EV >= +6.0%{vig_note}），寧缺勿濫。",
                 "support_steam": support_steam, "sharp_lead_steam": sharp_lead_hit,
                 "adverse_drift": False, "news_risk": news_risk,
-                "sharp_confirmed": sharp_confirmed, "value_profile": "NONE",
+                "sharp_confirmed": sharp_confirmed,
+                "clv_steam_confirmed": clv_steam_confirmed,
+                "value_profile": "NONE",
             }
 
         prof_note = "（冷門價值盤・已按 1/5 Kelly 自動縮細注碼控制波動）" if value_profile == "UNDERDOG_VALUE" else ""
@@ -3709,11 +3983,14 @@ class FootballPredictorEngine:
             "tier": "A", "label": "A 級・價值精選", "short_label": "A 級值搏",
             "reason": f"達盈利值搏門檻（賠率 {odds_v:.2f} · EV +{ev:.1f}%）。{prof_note}"
             + (f"（外圍銳盤確認錯價 +{sharp_edge_pct:.1f}%）" if sharp_confirmed else "")
+            + (f"（CLV 模型預測開波前跌水 +{float(pred_clv):.1f}%）" if clv_steam_confirmed else "")
+            + ("（CLV 模型提示走資風險，已鎖定不可升上 S 級）" if clv_drift_warn else "")
             + ("（留意：有相關陣容新聞警號，已鎖定不可升上 S 級）" if news_risk else ""),
             "support_steam": support_steam or sharp_lead_hit,
             "sharp_lead_steam": sharp_lead_hit,
             "adverse_drift": False, "news_risk": news_risk,
             "sharp_confirmed": sharp_confirmed,
+            "clv_steam_confirmed": clv_steam_confirmed,
             "value_profile": value_profile,
         }
 
@@ -4066,8 +4343,9 @@ class FootballPredictorEngine:
             f2_st, f2_d, f2_n = "risk", -8.0, f"模型分歧較大 ({agr_m}/{tot_m})"
         factors.append({"key": "consensus", "label": "模型共識度", "status": f2_st, "delta": f2_d, "note": f2_n})
 
-        # 3. Live Odds Movement (Steam / Drift + External Sharp Lead Steam)
+        # 3. Live Odds Movement (Steam / Drift + External Sharp Lead Steam + Predicted CLV Flow)
         f3_st, f3_d, f3_n = "missing", 0.0, "暫無顯著賠率異動"
+        pred_clv_f3 = pick.get("pred_clv_pct")
         if odds_movement:
             d_pct = 0.0
             sl_hit = bool(
@@ -4085,30 +4363,40 @@ class FootballPredictorEngine:
                     ov_d = float(odds_movement.get("hil_delta_over_pct") or 0.0)
                     d_pct = ov_d if side == "H" else -ov_d
                 if d_pct >= 3.5:
-                    f3_st, f3_d, f3_n = "positive", 5.0, f"資金順勢跌水 (+{d_pct:.1f}%)"
+                    if pred_clv_f3 is not None and float(pred_clv_f3) >= 0.8:
+                        f3_st, f3_d, f3_n = "positive", 6.0, f"資金順勢跌水 (+{d_pct:.1f}%) · CLV 預測 +{float(pred_clv_f3):.1f}%"
+                    else:
+                        f3_st, f3_d, f3_n = "positive", 5.0, f"資金順勢跌水 (+{d_pct:.1f}%)"
                 elif d_pct <= -3.5:
                     f3_st, f3_d, f3_n = "risk", -10.0, f"臨場升水背馳 ({d_pct:.1f}%)"
+                elif pred_clv_f3 is not None and float(pred_clv_f3) >= 0.8:
+                    f3_st, f3_d, f3_n = "positive", 3.5, f"CLV 模型預測開波前跌水 (+{float(pred_clv_f3):.1f}% 資金流入)"
+                elif pred_clv_f3 is not None and float(pred_clv_f3) <= -1.0:
+                    f3_st, f3_d, f3_n = "risk", -4.5, f"CLV 模型預測開波前走資升水 ({float(pred_clv_f3):.1f}%)"
                 else:
                     f3_st, f3_d, f3_n = "neutral", 0.0, "盤口水位平穩"
+        elif pred_clv_f3 is not None and float(pred_clv_f3) >= 0.8:
+            f3_st, f3_d, f3_n = "positive", 3.5, f"CLV 模型預測開波前跌水 (+{float(pred_clv_f3):.1f}% 資金流入)"
+        elif pred_clv_f3 is not None and float(pred_clv_f3) <= -1.0:
+            f3_st, f3_d, f3_n = "risk", -4.5, f"CLV 模型預測開波前走資升水 ({float(pred_clv_f3):.1f}%)"
         factors.append({"key": "odds_flow", "label": "臨場資金流", "status": f3_st, "delta": f3_d, "note": f3_n})
 
-        # 4. International Sharp Odds Edge (Multi-book consensus vs HKJC, including Draw & O/U)
+        # 4. International Sharp Odds Edge (All 3 Main Markets: HAD + HDC spreads + HIL totals)
         f4_st, f4_d, f4_n = "missing", 0.0, "未匹配國際盤口"
         if intl_comparison:
             prov = intl_comparison.get("provider") or "國際盤"
-            if mk in ("HAD", "HDC") and side in ("H", "D", "A"):
-                edge_key = f"hkjc_edge_{side}" if side in ("H", "D", "A") else "hkjc_edge_H"
-                edge = float(intl_comparison.get(edge_key) or 0.0)
-                if edge >= 2.0:
-                    f4_st, f4_d, f4_n = "positive", 4.0, f"優於 {prov} (+{edge:.1f}%)"
-                elif edge <= -3.0:
-                    f4_st, f4_d, f4_n = "risk", -4.0, f"差於 {prov} ({edge:.1f}%)"
+            edge_v = self._calc_sharp_edge_for_pick(pick, intl_comparison)
+            if edge_v is not None:
+                if edge_v >= 1.5:
+                    f4_st, f4_d, f4_n = "positive", 4.0, f"銳盤錯價優於 {prov} (+{edge_v:.1f}%)"
+                elif edge_v <= -3.0:
+                    f4_st, f4_d, f4_n = "risk", -5.0, f"低於 {prov} 公平水位 ({edge_v:.1f}%)"
                 else:
-                    f4_st, f4_d, f4_n = "neutral", 0.0, f"與 {prov} 貼近 ({edge:+.1f}%)"
+                    f4_st, f4_d, f4_n = "neutral", 0.0, f"與 {prov} 貼近 ({edge_v:+.1f}%)"
             elif mk == "HIL" and intl_comparison.get("over_under"):
                 f4_st, f4_d, f4_n = "neutral", 0.0, f"{prov} 參考大細線 {intl_comparison['over_under']} 球"
             else:
-                f4_st, f4_d, f4_n = "neutral", 0.0, f"{prov} 主客和已同步"
+                f4_st, f4_d, f4_n = "neutral", 0.0, f"{prov} 國際盤已同步"
         factors.append({"key": "intl_odds", "label": "國際銳盤對比", "status": f4_st, "delta": f4_d, "note": f4_n})
 
         # 5. 72h News Intelligence

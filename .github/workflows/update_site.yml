@@ -39,6 +39,8 @@ jobs:
             data_cache/ml_ensemble_v9.npz
             data_cache/ml_ensemble_v9.json
             data_cache/calibration_v9.json
+            data_cache/clv_steam_v1.npz
+            data_cache/odds_api_cache_v1.json
             data_cache/city_geo_cache.json
           key: ml-v9-${{ steps.week.outputs.key }}-${{ hashFiles('backend/predictor.py', 'backend/data_fetcher.py', 'backend/tracker.py', 'backend/backtest.py') }}
           restore-keys: |
@@ -51,6 +53,7 @@ jobs:
       - name: Fetch live odds, run calibrated v9 ML ensemble, settle results, and export docs snapshot
         env:
           HISTORICAL_CACHE_MAX_AGE_HOURS: "168"
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
         run: python -m backend.export_static
 
       - name: Commit updated snapshot to GitHub Pages

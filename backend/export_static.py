@@ -181,6 +181,7 @@ async def export_all() -> Dict[str, Any]:
                             "risk": (an.get("all_factor_verdict") or {}).get("risk_count", 0),
                             "action": (an.get("all_factor_verdict") or {}).get("action_label") or "",
                         },
+                        "pred_clv_pct": stp.get("pred_clv_pct"),
                         "best_pick": stp,
                         "top_reason": an["summary"]["reasons"][0] if an["summary"]["reasons"] else "",
                     })
@@ -223,6 +224,9 @@ async def export_all() -> Dict[str, Any]:
                     steam_bonus = 4.0 if st.get("support_steam") else 0.0
                     sharp_bonus = 5.0 if st.get("sharp_confirmed") else 0.0
                     sharp_lead_bonus = 9.0 if st.get("sharp_lead_steam") else 0.0
+                    clv_v = bp.get("pred_clv_pct")
+                    clv_rank_bonus = 4.0 if (clv_v is not None and float(clv_v) >= 0.8) else (-4.0 if (clv_v is not None and float(clv_v) <= -1.0) else 0.0)
+                    golden_rank_bonus = 2.5 if (bp.get("market") in ("HDC", "HIL", "FHL") and 1.72 <= float(bp.get("odds") or 0.0) <= 2.15) else 0.0
                     af_delta = float((an.get("all_factor_verdict") or {}).get("delta_total") or 0.0)
                     lu_data = an.get("lineups") or {}
                     lineup_confirmed = bool(lu_data.get("home") and lu_data.get("away"))
@@ -233,7 +237,7 @@ async def export_all() -> Dict[str, Any]:
                         if (lineup_confirmed or (lead_mins is not None and lead_mins <= 120.0))
                         else "EARLY_WATCH"
                     )
-                    # Profit-First ROI + Sharp Lead Steam + All-Factor ranking
+                    # Profit-First ROI + CLV Front-Run + Golden Band + Sharp Lead Steam + All-Factor ranking
                     rank_score = (
                         max(min(bp["ev"], 15.0), -6.0) * 2.35
                         + bp["prob"] * 0.35
@@ -243,6 +247,8 @@ async def export_all() -> Dict[str, Any]:
                         + steam_bonus
                         + sharp_bonus
                         + sharp_lead_bonus
+                        + clv_rank_bonus
+                        + golden_rank_bonus
                         + af_delta * 0.65
                     )
                     top_pick_candidates.append({
@@ -264,6 +270,7 @@ async def export_all() -> Dict[str, Any]:
                         "lineup_confirmed": lineup_confirmed,
                         "lock_status": lock_status,
                         "sharp_edge_pct": bp.get("sharp_edge_pct"),
+                        "pred_clv_pct": clv_v,
                         "market_vig_pct": bp.get("market_vig_pct"),
                         "key_absence_risk": bool((an.get("match_context") or {}).get("home_key_absent") or (an.get("match_context") or {}).get("away_key_absent")),
                         "weather_alert": ((an.get("match_context") or {}).get("weather") or {}).get("label") if (an.get("match_context") or {}).get("weather_heavy") else None,
@@ -302,7 +309,9 @@ async def export_all() -> Dict[str, Any]:
     # Update pre-kickoff closing odds & CLV% for pending locked picks (freezes at kickoff)
     pred_tracker.update_closing_odds(all_matches, now_ts=now)
 
-    parlays_data = predictor.build_parlays(all_matches, odds_movements=odds_movements, now_ts=now)
+    parlays_data = predictor.build_parlays(
+        all_matches, odds_movements=odds_movements, now_ts=now, precomputed_analyses=analyses
+    )
     tracker_summary = pred_tracker.build_summary()
 
     compact_matches = []
