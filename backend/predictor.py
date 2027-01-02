@@ -2729,6 +2729,18 @@ class FootballPredictorEngine:
             ht_h, ht_d, ht_a = 0.35 * ht_stat[0] + 0.65 * fha_mkt[0], 0.35 * ht_stat[1] + 0.65 * fha_mkt[1], 0.35 * ht_stat[2] + 0.65 * fha_mkt[2]
         else:
             ht_h, ht_d, ht_a = ht_stat
+        # Tactical / Derby / Heavy-Rain half-time draw boost (tight cagey first halves)
+        ht_draw_boost = 0.0
+        if tactical_matchup.get("pattern") in ("siege_corners", "counter_neutralized"):
+            ht_draw_boost += 0.018
+        if match_nature.get("is_derby") or match_nature.get("is_cup"):
+            ht_draw_boost += 0.015
+        if prematch_ctx.get("weather_heavy"):
+            ht_draw_boost += 0.015
+        if ht_draw_boost > 0.0:
+            ht_d = min(0.62, ht_d + ht_draw_boost)
+            ht_h = max(0.03, ht_h - 0.5 * ht_draw_boost)
+            ht_a = max(0.03, ht_a - 0.5 * ht_draw_boost)
         sht = max(ht_h + ht_d + ht_a, 1e-6)
         ht_probs = (ht_h / sht, ht_d / sht, ht_a / sht)
 
@@ -2931,9 +2943,17 @@ class FootballPredictorEngine:
                 if allow_hil and (ln.get("main") or abs(cal_ev) < 25):
                     candidates.append(item)
 
+        has_corn_depth = bool(
+            data_level == "full_ml"
+            and h_hist and a_hist
+            and self.state.corner_matches[h_hist] >= 5
+            and self.state.corner_matches[a_hist] >= 5
+        )
         chl_analysis = []
         for ln in chl_lines[:4]:
             cond = ln["condition"]
+            c_vals_ln = parse_line_condition(cond)
+            c_line_mid = (sum(c_vals_ln) / len(c_vals_ln)) if c_vals_ln else None
             chl_mkt_pair = devig_odds([float(ln["H"]), float(ln["L"])]) if (ln.get("H") and ln.get("L") and float(ln["H"]) > 1.0 and float(ln["L"]) > 1.0) else None
             for side, side_ch in [("H", "大"), ("L", "細")]:
                 od = ln[side]
@@ -2943,29 +2963,38 @@ class FootballPredictorEngine:
                 cal_eff = self._shrink_disagreement(self._calibrate_prob("CHL", raw_eff), mkt_fp)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
+                dir_gap = ((exp_corners - c_line_mid) if side == "H" else (c_line_mid - exp_corners)) if c_line_mid is not None else 0.0
                 item = {
                     "market": "CHL", "market_ch": "角球大細", "line": cond, "main": ln.get("main", False),
                     "side": side, "selection": f"角球{side_ch} ({cond}個)",
                     "odds": od, "prob": round(cal_eff * 100.0, 1), "raw_prob": res["eff_win_prob"],
                     "raw_win_prob": res["win_prob"], "push_prob": res["push_prob"],
                     "fair_odds": round(1.0 / max(cal_eff, 0.01), 2), "ev": round(cal_ev, 1),
+                    "line_gap": round(dir_gap, 2), "has_corn_depth": has_corn_depth,
                 }
                 chl_analysis.append(item)
-                if allow_chl and ln.get("main") and stat_corn_mu is not None:
+                # Strict Corner Sniper Gate for CHL: full_ml + >=5 corner matches each + >=0.90 directional edge
+                if ln.get("main") and has_corn_depth and dir_gap >= 0.90 and abs(cal_ev) < 22:
                     candidates.append(item)
 
         fha_analysis = []
         if fha:
-            for code, label, prob in [("H", f"半場主勝 ({home_ch})", ht_probs[0]), ("D", "半場和局", ht_probs[1]), ("A", f"半場客勝 ({away_ch})", ht_probs[2])]:
+            fha_mp = (fha_mkt[0], fha_mkt[1], fha_mkt[2]) if fha_mkt else (None, None, None)
+            for idx_ht, (code, label, prob) in enumerate([("H", f"半場主勝 ({home_ch})", ht_probs[0]), ("D", "半場和局", ht_probs[1]), ("A", f"半場客勝 ({away_ch})", ht_probs[2])]):
                 od = fha.get(code)
                 if not od:
                     continue
-                ev = (prob * od - 1.0) * 100.0
-                fha_analysis.append({
+                cal_ht_p = self._shrink_disagreement(prob, fha_mp[idx_ht])
+                ev = (cal_ht_p * od - 1.0) * 100.0
+                item = {
                     "market": "FHA", "market_ch": "半場主客和", "code": code, "main": True,
-                    "selection": label, "odds": od, "prob": round(prob * 100.0, 1),
-                    "fair_odds": round(1.0 / max(prob, 0.01), 2), "ev": round(ev, 1),
-                })
+                    "selection": label, "odds": od, "prob": round(cal_ht_p * 100.0, 1),
+                    "raw_prob": round(prob * 100.0, 1),
+                    "fair_odds": round(1.0 / max(cal_ht_p, 0.01), 2), "ev": round(ev, 1),
+                }
+                fha_analysis.append(item)
+                if abs(ev) < 25:
+                    candidates.append(item)
 
         fhl_analysis = []
         for ln in (odds.get("FHL") or [])[:4]:
@@ -2994,6 +3023,8 @@ class FootballPredictorEngine:
         fch_analysis = []
         for ln in fch_lines[:4]:
             cond = ln["condition"]
+            fc_vals_ln = parse_line_condition(cond)
+            fc_line_mid = (sum(fc_vals_ln) / len(fc_vals_ln)) if fc_vals_ln else None
             fch_mkt_pair = devig_odds([float(ln["H"]), float(ln["L"])]) if (ln.get("H") and ln.get("L") and float(ln["H"]) > 1.0 and float(ln["L"]) > 1.0) else None
             for side, side_ch in [("H", "大"), ("L", "細")]:
                 od = ln[side]
@@ -3003,38 +3034,19 @@ class FootballPredictorEngine:
                 cal_eff = self._shrink_disagreement(self._calibrate_prob("CHL", raw_eff), mkt_fp)
                 push_p = res["push_prob"] / 100.0
                 cal_ev = ((cal_eff * (1.0 - push_p)) * od + push_p - 1.0) * 100.0
+                dir_gap_ht = ((exp_ht_corners - fc_line_mid) if side == "H" else (fc_line_mid - exp_ht_corners)) if fc_line_mid is not None else 0.0
                 item = {
                     "market": "FCH", "market_ch": "半場角球大細", "line": cond, "main": ln.get("main", False),
                     "side": side, "selection": f"半場角球{side_ch} ({cond}個)",
                     "odds": od, "prob": round(cal_eff * 100.0, 1), "raw_prob": res["eff_win_prob"],
                     "raw_win_prob": res["win_prob"], "push_prob": res["push_prob"],
                     "fair_odds": round(1.0 / max(cal_eff, 0.01), 2), "ev": round(cal_ev, 1),
+                    "line_gap": round(dir_gap_ht, 2), "has_corn_depth": has_corn_depth,
                 }
                 fch_analysis.append(item)
-                # Keep FCH on match detail tab for reference only (unbacktested market excluded from Top Picks)
-
-        hft_probs = compute_hft_matrix(exp_home_goals, exp_away_goals, ht_probs, (final_h, final_d, final_a))
-        hft_odds_map = {x["code"]: x["odds"] for x in (odds.get("HFT") or [])}
-        hft_all = []
-        for code, ch_name in HFT_LABELS_CH.items():
-            pr = hft_probs.get(code, 0.0)
-            od = hft_odds_map.get(code)
-            ev = (pr * od - 1.0) * 100.0 if od else None
-            hft_all.append({"code": code, "label": ch_name, "prob": round(pr * 100.0, 1), "odds": od, "ev": round(ev, 1) if ev is not None else None})
-        top_hft = sorted(hft_all, key=lambda x: x["prob"], reverse=True)[:4]
-        val_hft = sorted([x for x in hft_all if x["odds"] and x["prob"] >= 6.0], key=lambda x: x["ev"] if x["ev"] is not None else -999, reverse=True)[:2]
-
-        crs_odds_map = {x["score"]: x["odds"] for x in (odds.get("CRS") or [])}
-        crs_all = []
-        for hg in range(6):
-            for ag in range(6):
-                p_sc = float(final_mat[hg, ag])
-                key = f"{hg:02d}:{ag:02d}"
-                od = crs_odds_map.get(key)
-                ev = (p_sc * od - 1.0) * 100.0 if od else None
-                crs_all.append({"score": f"{hg}-{ag}", "hkjc_key": key, "prob": round(p_sc * 100.0, 1), "odds": od, "ev": round(ev, 1) if ev is not None else None})
-        top_scores = sorted(crs_all, key=lambda x: x["prob"], reverse=True)[:4]
-        value_scores = sorted([x for x in crs_all if x["odds"] and x["prob"] >= 4.5], key=lambda x: x["ev"] if x["ev"] is not None else -999, reverse=True)[:2]
+                # Strict Corner Sniper Gate for FCH: full_ml + >=5 corner matches each + >=0.45 directional edge
+                if ln.get("main") and has_corn_depth and dir_gap_ht >= 0.45 and abs(cal_ev) < 22:
+                    candidates.append(item)
 
         fd_lg_for_gate = HKJC_TO_FD_LEAGUE.get(tourn_code) or (self.state.team_league.get(h_hist) if h_hist else None)
 
@@ -3060,16 +3072,33 @@ class FootballPredictorEngine:
         sl_side = (odds_movement or {}).get("sharp_lead_side") if (odds_movement or {}).get("sharp_lead_steam") else None
 
         def _is_underdog_value(c: Dict[str, Any]) -> bool:
-            if c["market"] not in ("HAD", "HDC", "HIL", "FHL"):
+            if c["market"] not in ("HAD", "FHA", "HDC", "HIL", "FHL"):
                 return False
             if not (2.40 <= c["odds"] <= 4.20 and c["prob"] >= 28.0):
                 return False
-            has_sl = bool(sl_side and c["market"] in ("HAD", "HDC") and (c.get("code") or c.get("side")) == sl_side)
+            has_sl = bool(sl_side and c["market"] in ("HAD", "HDC", "FHA") and (c.get("code") or c.get("side")) == sl_side)
             return c["ev"] >= (4.5 if has_sl else 6.0)
 
         def _is_core_value(c: Dict[str, Any]) -> bool:
+            mk_c = c["market"]
+            if mk_c == "CHL":
+                return (
+                    bool(c.get("has_corn_depth"))
+                    and float(c.get("line_gap") or 0.0) >= 0.90
+                    and 1.72 <= c["odds"] <= 2.65
+                    and c["ev"] >= 4.5
+                    and c["prob"] >= 48.0
+                )
+            if mk_c == "FCH":
+                return (
+                    bool(c.get("has_corn_depth"))
+                    and float(c.get("line_gap") or 0.0) >= 0.45
+                    and 1.72 <= c["odds"] <= 2.55
+                    and c["ev"] >= 5.5
+                    and c["prob"] >= 48.0
+                )
             return (
-                c["market"] in ("HAD", "HDC", "HIL", "FHL")
+                mk_c in ("HAD", "FHA", "HDC", "HIL", "FHL")
                 and 1.72 <= c["odds"] <= 2.85
                 and c["ev"] >= 3.5
                 and c["prob"] >= 45.0
@@ -3125,13 +3154,13 @@ class FootballPredictorEngine:
         ):
             switched_from = raw_best.get("selection")
 
-        # Dedicated Steady Mid-Odds pick (1.72-2.60, prob >= 50%, EV >= 2.0%, backtested markets only) for Tab 2
+        # Dedicated Steady Mid-Odds pick across all 7 target markets (1.72-2.60, prob >= 50%, EV >= 2.0%) for Tab 2
         steady_pool = [
             c for c in candidates
-            if c["market"] in ("HAD", "HDC", "HIL", "FHL")
+            if c["market"] in ("HAD", "FHA", "HDC", "HIL", "FHL", "CHL", "FCH")
             and 1.72 <= c["odds"] <= 2.60
             and c["prob"] >= 50.0
-            and c["ev"] >= 2.0
+            and c["ev"] >= (4.5 if c["market"] in ("CHL", "FCH") else 2.0)
         ]
         steady_pool.sort(key=lambda c: (c["ev"] * 1.8 + c["prob"] * 0.6), reverse=True)
         steady_pick = steady_pool[0] if steady_pool else None
@@ -3389,14 +3418,12 @@ class FootballPredictorEngine:
             },
             "markets": {
                 "HAD": {"best": _best_in_market(had_analysis), "options": had_analysis},
+                "FHA": {"best": _best_in_market(fha_analysis), "options": fha_analysis},
                 "HDC": {"best": _best_in_market(hdc_analysis), "options": hdc_analysis},
                 "HIL": {"best": _best_in_market(hil_analysis), "options": hil_analysis},
                 "FHL": {"best": _best_in_market(fhl_analysis), "options": fhl_analysis},
                 "CHL": {"best": _best_in_market(chl_analysis), "options": chl_analysis},
                 "FCH": {"best": _best_in_market(fch_analysis), "options": fch_analysis},
-                "FHA": {"best": _best_in_market(fha_analysis), "options": fha_analysis},
-                "HFT": {"top_combos": top_hft, "value_combos": val_hft},
-                "CRS": {"top_scores": top_scores, "value_scores": value_scores},
             },
             "team_stats": {"home": home_profile, "away": away_profile, "h2h": h2h_list},
             "model_info": self.metrics,
@@ -3572,7 +3599,7 @@ class FootballPredictorEngine:
         odds_v = float(best_pick.get("odds") or 0.0)
         ev = float(best_pick.get("ev") or -99.0)
         mk = best_pick.get("market") or ""
-        mk_allowed = mk in ("HAD", "HDC", "HIL", "FHL")
+        mk_allowed = mk in ("HAD", "FHA", "HDC", "HIL", "FHL", "CHL", "FCH")
         lg_skill = (self.backtest_report.get("league_skill") or {}).get(league_code or "") or {}
         lg_tier = lg_skill.get("tier") or "B"
         tot_models = int(consensus.get("total") or 6)
@@ -3581,7 +3608,7 @@ class FootballPredictorEngine:
         sharp_lead_hit = bool(
             odds_movement
             and odds_movement.get("sharp_lead_steam")
-            and mk in ("HAD", "HDC")
+            and mk in ("HAD", "HDC", "FHA")
             and odds_movement.get("sharp_lead_side") == side_bp
         )
         # Vig-Adjusted EV Hurdle: high-vig retail markets (>11%) require higher EV to clear margin
@@ -3590,17 +3617,34 @@ class FootballPredictorEngine:
         min_ev_s = 6.5 if high_vig else 5.0
 
         is_underdog_band = (
-            mk in ("HAD", "HDC", "HIL", "FHL")
+            mk in ("HAD", "FHA", "HDC", "HIL", "FHL")
             and 2.40 <= odds_v <= 4.20
             and prob >= 28.0
             and ev >= (4.5 if (sharp_lead_hit or sharp_confirmed) else 6.0)
         )
-        is_core_band = (
-            mk_allowed
-            and 1.72 <= odds_v <= 2.85
-            and prob >= 45.0
-            and ev >= min_ev_a
-        )
+        if mk == "CHL":
+            is_core_band = (
+                bool(best_pick.get("has_corn_depth"))
+                and float(best_pick.get("line_gap") or 0.0) >= 0.90
+                and 1.72 <= odds_v <= 2.65
+                and prob >= 48.0
+                and ev >= 4.5
+            )
+        elif mk == "FCH":
+            is_core_band = (
+                bool(best_pick.get("has_corn_depth"))
+                and float(best_pick.get("line_gap") or 0.0) >= 0.45
+                and 1.72 <= odds_v <= 2.55
+                and prob >= 48.0
+                and ev >= 5.5
+            )
+        else:
+            is_core_band = (
+                mk_allowed
+                and 1.72 <= odds_v <= 2.85
+                and prob >= 45.0
+                and ev >= min_ev_a
+            )
         value_profile = (
             "SHARP_STEAM" if sharp_lead_hit
             else ("UNDERDOG_VALUE" if (is_underdog_band and prob < 48.0) else "CORE_VALUE")
@@ -3701,6 +3745,13 @@ class FootballPredictorEngine:
             raw_u = min(raw_u, 0.8)
         if data_level != "full_ml":
             raw_u = min(raw_u, 0.5)
+        mk_k = (best_pick.get("market") or "").upper()
+        if mk_k == "FCH":
+            raw_u = min(raw_u, 0.6)
+        elif mk_k == "CHL":
+            raw_u = min(raw_u, 1.0)
+        elif mk_k == "FHA":
+            raw_u = min(raw_u, 1.2)
         if drawdown_brake:
             raw_u *= 0.50
         return round(float(np.clip(raw_u, 0.3, 2.0)), 1)
@@ -4170,26 +4221,30 @@ class FootballPredictorEngine:
             if pat == "counter_neutralized":
                 if mk in ("HIL", "FHL") and side == "L":
                     f9_st, f9_d, f9_n = "positive", 4.0, "對手唔主攻防反失效，利好細波"
+                elif mk == "FHA" and side == "D":
+                    f9_st, f9_d, f9_n = "positive", 3.5, "對手唔主攻節奏膠著，利好半場和局"
                 elif mk in ("HIL", "FHL") and side == "H":
                     f9_st, f9_d, f9_n = "risk", -4.0, "防反遇保守對手易膠著，不利大波"
-                elif mk in ("HAD", "HDC") and side in ("H", "A") and (c_side == side or c_side == "BOTH"):
+                elif mk in ("HAD", "HDC", "FHA") and side in ("H", "A") and (c_side == side or c_side == "BOTH"):
                     f9_st, f9_d, f9_n = "risk", -4.0, "對手唔主攻，防反武器失效"
                 else:
                     f9_st, f9_d, f9_n = "neutral", 0.0, tactical_matchup["summary"]
             elif pat == "counter_threat":
-                if mk in ("HAD", "HDC") and side == c_side:
+                if mk in ("HAD", "HDC", "FHA") and side == c_side:
                     f9_st, f9_d, f9_n = "positive", 3.0, "對家壓上留空位，利好防反偷雞"
-                elif mk in ("HAD", "HDC") and side != c_side and side in ("H", "A"):
+                elif mk in ("HAD", "HDC", "FHA") and side != c_side and side in ("H", "A"):
                     f9_st, f9_d, f9_n = "risk", -2.5, "壓上易被對手防反打穿"
                 else:
                     f9_st, f9_d, f9_n = "neutral", 0.0, tactical_matchup["summary"]
             elif pat == "siege_corners":
                 if mk in ("CHL", "FCH") and side == "H":
-                    f9_st, f9_d, f9_n = "positive", 4.0, "主攻圍攻鐵桶，利好角球大"
+                    f9_st, f9_d, f9_n = "positive", 4.5, "主攻圍攻鐵桶，利好角球大"
                 elif mk == "FHL" and side == "L":
                     f9_st, f9_d, f9_n = "positive", 3.0, "鐵桶上半場難破，利好半場細"
+                elif mk == "FHA" and side == "D":
+                    f9_st, f9_d, f9_n = "positive", 3.0, "鐵桶上半場死守，利好半場和局"
                 elif mk in ("CHL", "FCH") and side == "L":
-                    f9_st, f9_d, f9_n = "risk", -4.0, "圍攻格局不利角球細"
+                    f9_st, f9_d, f9_n = "risk", -4.5, "圍攻格局不利角球細"
                 else:
                     f9_st, f9_d, f9_n = "neutral", 0.0, tactical_matchup["summary"]
             elif pat == "open_tempo":
@@ -4229,7 +4284,7 @@ class FootballPredictorEngine:
         f11_st, f11_d, f11_n = "neutral", 0.0, "常規聯賽環境"
         if match_nature and (match_nature.get("is_derby") or match_nature.get("is_cup")):
             lbl_mn = match_nature.get("label") or "關鍵盃戰"
-            if mk == "HAD" and side == "D":
+            if mk in ("HAD", "FHA") and side == "D":
                 f11_st, f11_d, f11_n = "positive", 3.0, f"{lbl_mn}緊張膠著，利好和局"
             elif mk == "HDC":
                 try:

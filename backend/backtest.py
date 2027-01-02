@@ -251,6 +251,7 @@ def run_multi_market_backtest(
     eval_hilo_fn: Callable[[np.ndarray, str, str, float], Dict[str, float]],
     cal_fhl_o15: Optional[np.ndarray] = None,
     hdc_ml_h_map: Optional[Dict[int, float]] = None,
+    cal_fha: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
     Reproduce live score-matrix + market evaluation on the chronological validation set,
@@ -273,6 +274,7 @@ def run_multi_market_backtest(
     rec_hil: List[Tuple[float, float, float, int]] = []
     rec_chl: List[Tuple[float, float, float, int]] = []
     rec_fhl: List[Tuple[float, float, float, int]] = []
+    rec_fha: List[Tuple[float, float, float, int]] = []
     # Out-of-sample +EV profit simulation records on val[n//2:]: (idx, market, raw_p, odds, prof)
     sim_ev_bets: List[Tuple[int, str, float, float, float]] = []
     sim_half_idx = n // 2
@@ -381,15 +383,21 @@ def run_multi_market_backtest(
             if outcome in ("WIN", "LOSE"):
                 rec_chl.append((raw_p, 1.0 if outcome == "WIN" else 0.0, float("nan"), i))
 
-        # FHL (First-Half Over/Under 1.5 Goals calibration — no historical HT odds)
+        # FHL & FHA (First-Half Goals 1.5 & Half-Time 1X2 calibration — no historical HT odds)
         hthg, htag = m.get("hthg"), m.get("htag")
-        if hthg is not None and htag is not None and cal_fhl_o15 is not None and i < len(cal_fhl_o15):
-            p_ht_o15 = float(np.clip(cal_fhl_o15[i], 0.06, 0.94))
-            pick_over_ht = p_ht_o15 >= 0.5
-            raw_p_ht = p_ht_o15 if pick_over_ht else (1.0 - p_ht_o15)
-            actual_over_ht = (int(hthg) + int(htag)) >= 2
-            hit_ht = 1.0 if (pick_over_ht == actual_over_ht) else 0.0
-            rec_fhl.append((raw_p_ht, hit_ht, float("nan"), i))
+        if hthg is not None and htag is not None:
+            if cal_fhl_o15 is not None and i < len(cal_fhl_o15):
+                p_ht_o15 = float(np.clip(cal_fhl_o15[i], 0.06, 0.94))
+                pick_over_ht = p_ht_o15 >= 0.5
+                raw_p_ht = p_ht_o15 if pick_over_ht else (1.0 - p_ht_o15)
+                actual_over_ht = (int(hthg) + int(htag)) >= 2
+                hit_ht = 1.0 if (pick_over_ht == actual_over_ht) else 0.0
+                rec_fhl.append((raw_p_ht, hit_ht, float("nan"), i))
+            if cal_fha is not None and i < len(cal_fha):
+                fha_row = np.clip(cal_fha[i], 1e-6, 1.0)
+                top_fha = int(np.argmax(fha_row))
+                actual_ht = 0 if int(hthg) > int(htag) else (1 if int(hthg) == int(htag) else 2)
+                rec_fha.append((float(fha_row[top_fha]), 1.0 if top_fha == actual_ht else 0.0, float("nan"), i))
 
     def _fit_and_eval(
         recs: List[Tuple[float, float, float, int]], market_name: str, has_odds: bool
@@ -474,6 +482,7 @@ def run_multi_market_backtest(
     cal_hil, sum_hil = _fit_and_eval(rec_hil, "HIL", True)
     cal_chl, sum_chl = _fit_and_eval(rec_chl, "CHL", False)
     cal_fhl, sum_fhl = _fit_and_eval(rec_fhl, "FHL", False)
+    cal_fha_iso, sum_fha = _fit_and_eval(rec_fha, "FHA", False)
 
     market_baseline = {
         "samples": len(mkt_ll_vals),
@@ -563,6 +572,7 @@ def run_multi_market_backtest(
         "league_skill": league_skill,
         "markets": {
             "HAD": sum_had,
+            "FHA": sum_fha,
             "HDC": sum_hdc,
             "HIL": sum_hil,
             "CHL": sum_chl,
@@ -570,6 +580,7 @@ def run_multi_market_backtest(
         },
         "calibrators": {
             "HAD": cal_had.to_dict(),
+            "FHA": cal_fha_iso.to_dict(),
             "HDC": cal_hdc.to_dict(),
             "HIL": cal_hil.to_dict(),
             "CHL": cal_chl.to_dict(),

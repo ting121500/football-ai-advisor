@@ -797,10 +797,9 @@ class FootballDataHub:
 
         try:
             async with httpx.AsyncClient(timeout=22.0) as client:
-                batch_a, batch_b, batch_c = await asyncio.gather(
-                    self._query_hkjc_batch(client, ["HAD", "HDC", "HIL", "CRS"]),
-                    self._query_hkjc_batch(client, ["CHL", "HFT", "FHA"]),
-                    self._query_hkjc_batch(client, ["FHL", "FCH"]),
+                batch_a, batch_b = await asyncio.gather(
+                    self._query_hkjc_batch(client, ["HAD", "HDC", "HIL", "FHA"]),
+                    self._query_hkjc_batch(client, ["FHL", "CHL", "FCH"]),
                     return_exceptions=True,
                 )
 
@@ -808,7 +807,7 @@ class FootballDataHub:
                 raise batch_a
 
             extra_pools_by_id: Dict[str, List[Dict[str, Any]]] = {}
-            for extra_batch in (batch_b, batch_c):
+            for extra_batch in (batch_b,):
                 if isinstance(extra_batch, list):
                     for m in extra_batch:
                         mid = str(m.get("id", ""))
