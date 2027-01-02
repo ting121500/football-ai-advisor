@@ -9,11 +9,12 @@ prediction results against official HKJC results, and exports a self-contained s
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .data_fetcher import data_hub, is_match_ended, is_match_started, normalize_team_name
 from .news_intel import news_engine
@@ -48,10 +49,19 @@ async def export_all() -> Dict[str, Any]:
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     DATA_OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Always sync frontend files to docs/ with relative paths for GitHub Pages subpaths
+    # Always sync frontend files to docs/ with content-hash cache-busting for GitHub Pages
+    css_bytes = (FRONTEND_DIR / "styles.css").read_bytes()
+    js_bytes = (FRONTEND_DIR / "app.js").read_bytes()
+    app_hash = hashlib.sha256(css_bytes + js_bytes).hexdigest()[:8]
+
     index_html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
-    index_html = index_html.replace('href="/static/styles.css"', 'href="./styles.css"')
-    index_html = index_html.replace('src="/static/app.js"', 'src="./app.js"')
+    index_html = index_html.replace(
+        '<meta name="theme-color"',
+        f'<meta name="app-build" content="{app_hash}" />\n  <meta name="theme-color"',
+        1,
+    )
+    index_html = index_html.replace('href="/static/styles.css"', f'href="./styles.css?v={app_hash}"')
+    index_html = index_html.replace('src="/static/app.js"', f'src="./app.js?v={app_hash}"')
     (DOCS_DIR / "index.html").write_text(index_html, encoding="utf-8")
     shutil.copy2(FRONTEND_DIR / "styles.css", DOCS_DIR / "styles.css")
     shutil.copy2(FRONTEND_DIR / "app.js", DOCS_DIR / "app.js")
@@ -375,9 +385,19 @@ async def export_all() -> Dict[str, Any]:
     with open(snapshot_path, "w", encoding="utf-8") as f:
         json.dump(snapshot, f, ensure_ascii=False, separators=(",", ":"))
 
+    # Write lightweight (~90 byte) version manifest AFTER snapshot.json for fast 45s frontend polling
+    version_path = DATA_OUT_DIR / "version.json"
+    version_payload = {
+        "fetched_at": snapshot["fetched_at"],
+        "app_hash": app_hash,
+        "total": len(compact_matches),
+    }
+    with open(version_path, "w", encoding="utf-8") as f:
+        json.dump(version_payload, f, ensure_ascii=False, separators=(",", ":"))
+
     size_kb = snapshot_path.stat().st_size / 1024.0
-    print(f"Exported {len(compact_matches)} active matches ({len(upcoming)} upcoming) & {len(parlays_data['parlays'])} parlays -> {snapshot_path} ({size_kb:.1f} KB)")
-    return {"exported": True, "matches": len(compact_matches), "upcoming": len(upcoming), "size_kb": round(size_kb, 1)}
+    print(f"Exported {len(compact_matches)} active matches ({len(upcoming)} upcoming) & {len(parlays_data['parlays'])} parlays -> {snapshot_path} ({size_kb:.1f} KB, app={app_hash})")
+    return {"exported": True, "matches": len(compact_matches), "upcoming": len(upcoming), "size_kb": round(size_kb, 1), "app_hash": app_hash}
 
 
 if __name__ == "__main__":
