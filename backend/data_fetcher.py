@@ -890,10 +890,11 @@ class FootballDataHub:
             }
 
     async def load_historical_data(self, max_age_hours: float = 24.0) -> int:
+        eff_max_age = float(os.environ.get("HISTORICAL_CACHE_MAX_AGE_HOURS") or max_age_hours)
         cache_file = CACHE_DIR / "fd_historical_v5.json.gz"
         if cache_file.exists():
             age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
-            if age_hours < max_age_hours:
+            if age_hours < eff_max_age:
                 try:
                     with gzip.open(cache_file, "rt", encoding="utf-8") as f:
                         self.historical_matches = json.load(f)
@@ -1123,10 +1124,11 @@ class FootballDataHub:
 
     async def load_espn_history(self, max_age_hours: float = 24.0, days_back: int = 720) -> int:
         """Phase C: Fetch last 2 seasons of completed results for Asian/Middle East leagues via ESPN scoreboard."""
+        eff_max_age = float(os.environ.get("HISTORICAL_CACHE_MAX_AGE_HOURS") or max_age_hours)
         cache_file = CACHE_DIR / "espn_history_v6.json.gz"
         if cache_file.exists():
             age_hours = (time.time() - cache_file.stat().st_mtime) / 3600.0
-            if age_hours < max_age_hours:
+            if age_hours < eff_max_age:
                 try:
                     with gzip.open(cache_file, "rt", encoding="utf-8") as f:
                         self.espn_historical_matches = json.load(f)

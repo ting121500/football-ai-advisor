@@ -1885,12 +1885,52 @@ if (els.mobileNav) {
   });
 }
 
-document.addEventListener("visibilitychange", async () => {
-  if (!document.hidden && Date.now() - state.lastLoadedMs > 5 * 60 * 1000) {
-    await fetchMatches(false);
-    if (state.activeView === "top_picks") await showTopPicks();
-    else if (state.activeView === "parlays") await showParlays();
-    else if (state.activeView === "tracker") await showTracker();
+let _autoReloadBusy = false;
+
+async function autoReloadIfNewer(forceCheck = false) {
+  if (_autoReloadBusy || document.hidden) return;
+  const elapsed = Date.now() - state.lastLoadedMs;
+  if (!forceCheck && elapsed < 3 * 60 * 1000) return;
+  _autoReloadBusy = true;
+  try {
+    if (IS_LOCAL_API) {
+      await fetchMatches(false);
+      if (state.activeView === "top_picks") await showTopPicks();
+      else if (state.activeView === "parlays") await showParlays();
+      else if (state.activeView === "tracker") await showTracker();
+      else if (state.activeView === "match" && state.selectedMatchId) await selectMatch(state.selectedMatchId);
+      return;
+    }
+    const prevTs = Number(state.snapshotFetchedAt || 0);
+    const res = await fetch(`./data/snapshot.json?t=${Date.now()}`, { cache: "no-store" });
+    if (!res.ok) return;
+    const fresh = await res.json();
+    state.lastLoadedMs = Date.now();
+    const nextTs = Number(fresh.fetched_at || 0);
+    if (nextTs > prevTs) {
+      state.staticSnapshot = fresh;
+      state.matches = fresh.matches || [];
+      state.leagues = fresh.leagues || [];
+      state.modelInfo = fresh.model || {};
+      state.snapshotFetchedAt = nextTs;
+      updateStatusBanner();
+      renderLeaguePills();
+      renderMatchList();
+      if (state.activeView === "top_picks") await showTopPicks();
+      else if (state.activeView === "parlays") await showParlays();
+      else if (state.activeView === "tracker") await showTracker();
+      else if (state.activeView === "match" && state.selectedMatchId) await selectMatch(state.selectedMatchId);
+    }
+  } catch {
+    // keep current snapshot intact on transient network hiccup
+  } finally {
+    _autoReloadBusy = false;
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && Date.now() - state.lastLoadedMs > 3 * 60 * 1000) {
+    autoReloadIfNewer(true);
   }
 });
 
@@ -1899,6 +1939,7 @@ setInterval(() => {
   updateStatusBanner();
   renderLeaguePills();
   renderMatchList();
+  autoReloadIfNewer(false);
 }, 60 * 1000);
 
 // Boot

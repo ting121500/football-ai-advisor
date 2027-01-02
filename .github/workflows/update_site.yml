@@ -2,8 +2,8 @@ name: Update Football AI Advisor Data
 
 on:
   schedule:
-    # Off-peak 15-minute cron to avoid GitHub :00/:15/:30/:45 throttling; pair with cron-job.org workflow_dispatch for exact 15m cadence
-    - cron: '7,22,37,52 * * * *'
+    # Off-peak 30-min fallback cron; primary exact 15m cadence is driven by cron-job.org workflow_dispatch
+    - cron: '8,38 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -39,6 +39,7 @@ jobs:
             data_cache/ml_ensemble_v9.npz
             data_cache/ml_ensemble_v9.json
             data_cache/calibration_v9.json
+            data_cache/city_geo_cache.json
           key: ml-v9-${{ steps.week.outputs.key }}-${{ hashFiles('backend/predictor.py', 'backend/data_fetcher.py', 'backend/tracker.py', 'backend/backtest.py') }}
           restore-keys: |
             ml-v9-${{ steps.week.outputs.key }}-
@@ -48,6 +49,8 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Fetch live odds, run calibrated v9 ML ensemble, settle results, and export docs snapshot
+        env:
+          HISTORICAL_CACHE_MAX_AGE_HOURS: "168"
         run: python -m backend.export_static
 
       - name: Commit updated snapshot to GitHub Pages
@@ -57,7 +60,16 @@ jobs:
           git add docs/
           if git diff --cached --quiet; then
             echo "No changes to commit."
-          else
-            git commit -m "Auto-update match predictions snapshot [skip ci]"
-            git push
+            exit 0
           fi
+          git commit -m "Auto-update match predictions snapshot [skip ci]"
+          for i in 1 2 3; do
+            git fetch origin main
+            git merge origin/main -X ours --no-edit || true
+            if git push origin main; then
+              echo "Pushed snapshot cleanly on attempt $i."
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1

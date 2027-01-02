@@ -1611,7 +1611,11 @@ class FootballPredictorEngine:
             try:
                 with open(MODEL_META_PATH, "r", encoding="utf-8") as f:
                     meta = json.load(f)
-                if meta.get("n_samples") == n_samples and n_samples > 500:
+                if (
+                    abs(int(meta.get("n_samples") or 0) - n_samples) <= 400
+                    and n_samples > 500
+                    and int((meta.get("metrics") or {}).get("features_count") or len(FEATURE_NAMES)) == len(FEATURE_NAMES)
+                ):
                     self._load_weights(np.load(MODEL_CACHE_PATH), meta)
                     self._load_calibrators_from_report(load_calibration_v9())
                     self.metrics["espn_teams_tracked"] = len(self.hub.espn_standings) + len(self.hub.espn_womens_standings)
