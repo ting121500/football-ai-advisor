@@ -2838,7 +2838,8 @@ class FootballPredictorEngine:
             if fc_vals:
                 p_fc_over = devig_odds([main_fch["H"], main_fch["L"]])[0]
                 mkt_ht_corn_mu = infer_corner_mean_from_line(sum(fc_vals) / len(fc_vals), p_fc_over)
-        stat_ht_corn_mu = exp_corners * 0.465 * tactical_matchup["ht_corn_mult"]
+        # Real football split: ~43.5% of corners occur in 1st half (~56.5% in 2nd half due to chasing & stoppage time)
+        stat_ht_corn_mu = exp_corners * 0.435 * tactical_matchup["ht_corn_mult"]
         if mkt_ht_corn_mu is not None:
             exp_ht_corners = 0.25 * stat_ht_corn_mu + 0.75 * mkt_ht_corn_mu
         else:
