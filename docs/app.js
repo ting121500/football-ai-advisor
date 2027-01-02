@@ -47,6 +47,7 @@ const state = {
   selectedMatchId: null,
   activeView: "top_picks",
   picksTab: "mode_c", // "mode_c" | "steady" | "high_win"
+  picksMarketFilter: "ALL", // "ALL" | "HAD_FHA" | "HDC" | "GOALS" | "CORNERS"
   bankroll: loadSavedBankroll(),
   topPicks: [],
   staticSnapshot: null,
@@ -457,12 +458,36 @@ async function showTopPicks() {
     state.topPicks = freshPicks;
 
     const upcomingCount = getActiveMatches().filter((m) => !isStartedNow(m, nowMs)).length;
-    const activeList =
+    const rawActiveList =
       state.picksTab === "high_win"
         ? freshHighWin
         : state.picksTab === "steady"
           ? freshSteady
           : freshPicks;
+
+    const matchMarketGroup = (p, grp) => {
+      if (grp === "ALL") return true;
+      const mk = (p.best_pick?.market || "").toUpperCase();
+      if (grp === "HAD_FHA") return mk === "HAD" || mk === "FHA";
+      if (grp === "HDC") return mk === "HDC";
+      if (grp === "GOALS") return mk === "HIL" || mk === "FHL";
+      if (grp === "CORNERS") return mk === "CHL" || mk === "FCH";
+      return true;
+    };
+    const activeList = rawActiveList.filter((p) => matchMarketGroup(p, state.picksMarketFilter));
+    const mkFilterDefs = [
+      { id: "ALL", label: "全部 7 盤" },
+      { id: "HAD_FHA", label: "主客和 (全/半)" },
+      { id: "HDC", label: "讓球" },
+      { id: "GOALS", label: "入球大細 (全/半)" },
+      { id: "CORNERS", label: "角球 (全/半)" },
+    ];
+    const mkFilterHtml = mkFilterDefs
+      .map((f) => {
+        const cnt = rawActiveList.filter((p) => matchMarketGroup(p, f.id)).length;
+        return `<button class="pill ${state.picksMarketFilter === f.id ? "is-active" : ""}" data-mkf="${f.id}" type="button">${f.label} (${cnt})</button>`;
+      })
+      .join("");
 
     const renderPickCards = (list) =>
       list
@@ -559,8 +584,16 @@ async function showTopPicks() {
         </div>
         <span class="bankroll-note">1.0u = 本金 1% (${fmtStakeHkd(1.0)}) · 單日風險上限 5.0u (${dailyCapHkd}) · 只存於本機瀏覽器</span>
       </div>
+      <div class="league-pills u-mb-16" id="picksMarketPills" role="group" aria-label="指定 7 大盤口篩選">${mkFilterHtml}</div>
       ${activeList.length ? `<div class="picks-grid">${renderPickCards(activeList)}</div>` : emptyBlock}
     `;
+
+    document.getElementById("picksMarketPills")?.querySelectorAll(".pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.picksMarketFilter = btn.dataset.mkf || "ALL";
+        showTopPicks();
+      });
+    });
 
     document.getElementById("bankrollInput")?.addEventListener("change", (ev) => {
       const val = Math.round(Number(ev.target.value));
@@ -764,12 +797,19 @@ async function showTracker() {
     const mktBase = bt?.market_baseline || null;
     const btMarkets = bt?.markets || null;
 
-    const mkNames = { HAD: "主客和 (HAD)", HDC: "讓球盤 (HDC)", HIL: "入球大細 2.5 (HIL)", FHL: "半場入球大細 1.5 (FHL)", CHL: "角球大細 (CHL)" };
+    const mkNames = {
+      HAD: "主客和 (HAD)",
+      FHA: "半場主客和 (FHA)",
+      HDC: "讓球盤 (HDC)",
+      HIL: "入球大細 2.5 (HIL)",
+      FHL: "半場入球大細 1.5 (FHL)",
+      CHL: "角球大細 (CHL)",
+    };
     const btRowsHtml = btMarkets
-      ? ["HAD", "HDC", "HIL", "FHL", "CHL"]
+      ? ["HAD", "FHA", "HDC", "HIL", "FHL", "CHL"]
           .map((mk) => {
             const r = btMarkets[mk];
-            if (!r) return "";
+            if (!r || !r.samples) return "";
             const b60 = (r.selectivity_curve || []).find((x) => x.min_prob_pct === 60);
             const b60Txt = b60 && b60.samples > 0 ? `${b60.hit_rate}% (${b60.samples}場)` : "樣本不足";
             const eceTxt = r.cal_ece !== null && r.cal_ece !== undefined ? `${r.cal_ece}%` : "-";
@@ -1804,22 +1844,6 @@ function renderMatchAnalysis(d) {
       ${fchRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場角球大細 (FCH)</h3>${(d.markets.FCH || {}).best ? `<span class="panel-sub">${esc(d.markets.FCH.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場角球線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${fchRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場角球大細 (FCH)</span><span>暫未開盤</span></div>`}
 
       ${fhaRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場主客和 (FHA)</h3>${d.markets.FHA.best ? `<span class="panel-sub">${esc(d.markets.FHA.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場選項</th><th class="is-num">賠率</th><th class="is-num">勝率</th><th class="is-num">EV</th></tr></thead><tbody>${fhaRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場主客和 (FHA)</span><span>暫未開盤</span></div>`}
-
-      <section class="panel">
-        <div class="panel-head"><h3 class="panel-title">半全場 (HFT)</h3><span class="panel-sub">最穩 4 項 + 值搏</span></div>
-        <div class="score-grid">
-          ${renderScoreCells(d.markets.HFT.top_combos, false, "label", "")}
-          ${renderScoreCells(d.markets.HFT.value_combos, true, "label", "值搏")}
-        </div>
-      </section>
-
-      <section class="panel u-span-all">
-        <div class="panel-head"><h3 class="panel-title">精選波膽參考 (CRS)</h3><span class="panel-sub">最可能比數 + 值搏</span></div>
-        <div class="score-grid is-wide">
-          ${renderScoreCells(d.markets.CRS.top_scores, false, "score", "")}
-          ${renderScoreCells(d.markets.CRS.value_scores, true, "score", "值搏")}
-        </div>
-      </section>
     </div>
 
     <section class="panel">
