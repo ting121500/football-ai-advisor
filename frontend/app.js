@@ -59,6 +59,12 @@ const state = {
   snapshotFetchedAt: 0,
   hasLiveOrSoon: false,
   lifecycleSig: "",
+  liveFilter: "in", // "in" | "post" | "pre"
+  liveFilterTouched: false,
+  espnEvents: [],
+  liveByMatchId: new Map(),
+  liveFetchedMs: 0,
+  liveError: "",
   modelInfo: {},
 };
 
@@ -73,6 +79,7 @@ const els = {
   btnTheme: document.getElementById("btnTheme"),
   metaThemeColor: document.getElementById("metaThemeColor"),
   btnTopPicks: document.getElementById("btnTopPicks"),
+  btnLiveScores: document.getElementById("btnLiveScores"),
   btnParlays: document.getElementById("btnParlays"),
   btnTracker: document.getElementById("btnTracker"),
   mobileNav: document.getElementById("mobileNav"),
@@ -151,6 +158,17 @@ function isEndedNow(obj, nowMs = Date.now()) {
 }
 
 function fmtLiveScore(m, includeCorners = false) {
+  const live = m?.id ? state.liveByMatchId.get(m.id) : null;
+  if (live && live.homeScore !== null && live.homeScore !== undefined && live.awayScore !== null && live.awayScore !== undefined) {
+    let txt = `${live.homeScore} - ${live.awayScore}`;
+    if (live.clock && live.clock !== "進行中" && (live.state === "in" || live.state === "post")) {
+      txt = `${live.clock} · ${txt}`;
+    }
+    if (includeCorners && live.corners !== null && live.corners !== undefined) {
+      txt += ` · ${live.corners} 角`;
+    }
+    return txt;
+  }
   const rr = m?.runningResult;
   if (!rr || rr.homeScore === null || rr.homeScore === undefined || rr.awayScore === null || rr.awayScore === undefined) {
     return "";
@@ -168,6 +186,210 @@ function fmtLiveScore(m, includeCorners = false) {
     }
   }
   return txt;
+}
+
+function normTeamEn(name) {
+  if (!name) return "";
+  let s = String(name)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/['’`.,\-/()&]/g, " ")
+    .replace(/\b(fc|afc|sc|cf|ac|as|fk|sk|sv|vfl|vfb|tsv|rc|cd|ud|sd|ca|ss|us|kv|krc|rsc|kaa|club)\b/g, " ")
+    .replace(/\butd\b/g, "united")
+    .replace(/\bst\b/g, "saint")
+    .replace(/\s+/g, " ")
+    .trim();
+  const aliases = {
+    "man united": "manchester united",
+    "man city": "manchester city",
+    "nottm forest": "nottingham forest",
+    "spurs": "tottenham hotspur",
+    "tottenham": "tottenham hotspur",
+    "wolves": "wolverhampton wanderers",
+    "inter": "inter milan",
+    "paris sg": "paris saint germain",
+    "psg": "paris saint germain",
+    "ath bilbao": "athletic bilbao",
+    "ath madrid": "atletico madrid",
+    "betis": "real betis",
+    "bayern": "bayern munich",
+    "dortmund": "borussia dortmund",
+    "leverkusen": "bayer leverkusen",
+    "ein frankfurt": "eintracht frankfurt",
+  };
+  return aliases[s] || s;
+}
+
+function teamsRoughlyMatch(a, b) {
+  const na = normTeamEn(a);
+  const nb = normTeamEn(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if (na.length >= 5 && nb.length >= 5 && (na.includes(nb) || nb.includes(na))) return true;
+  const ta = na.split(" ").filter((x) => x.length >= 3);
+  const tb = new Set(nb.split(" ").filter((x) => x.length >= 3));
+  if (!ta.length || !tb.size) return false;
+  const overlap = ta.filter((x) => tb.has(x)).length;
+  return overlap >= Math.max(1, Math.min(ta.length, tb.size));
+}
+
+function fmtEspnClock(shortDetail, stState) {
+  const raw = String(shortDetail || "").trim();
+  const up = raw.toUpperCase();
+  if (up === "HT") return "半場";
+  if (up === "FT") return "完場";
+  if (up === "AET") return "加時完";
+  if (up.includes("PEN")) return "十二碼完";
+  if (up.includes("POSTP")) return "延期";
+  if (up.includes("CANCEL")) return "取消";
+  if (raw && (raw.includes("'") || /^\d+/.test(raw))) return raw;
+  if (stState === "in") return "進行中";
+  if (stState === "post") return "完場";
+  return "";
+}
+
+function parseEspnScoreboardPayload(payload) {
+  const out = [];
+  for (const ev of payload?.events || []) {
+    const comp = (ev.competitions || [])[0];
+    if (!comp) continue;
+    const comps = comp.competitors || [];
+    const hc = comps.find((c) => c.homeAway === "home");
+    const ac = comps.find((c) => c.homeAway === "away");
+    if (!hc || !ac) continue;
+    const stType = comp.status?.type || {};
+    const stState = String(stType.state || "pre").toLowerCase(); // "pre" | "in" | "post"
+    const clock = fmtEspnClock(stType.shortDetail || comp.status?.displayClock, stState);
+    const homeId = String(hc.team?.id || "");
+    const awayId = String(ac.team?.id || "");
+    const hScore = stState === "pre" ? null : (hc.score !== undefined && hc.score !== "" ? Number(hc.score) : null);
+    const aScore = stState === "pre" ? null : (ac.score !== undefined && ac.score !== "" ? Number(ac.score) : null);
+
+    const keyEvents = [];
+    for (const det of comp.details || []) {
+      const isGoal = Boolean(det.scoringPlay);
+      const isRed = Boolean(det.redCard);
+      if (!isGoal && !isRed) continue;
+      const tid = String(det.team?.id || "");
+      const side = tid === homeId ? "H" : tid === awayId ? "A" : "";
+      const ath = (det.athletesInvolved || [])[0];
+      const player = ath?.shortName || ath?.displayName || "";
+      const min = String(det.clock?.displayValue || "").trim();
+      let tag = "";
+      if (isRed) tag = "(紅牌)";
+      else if (det.penaltyKick) tag = "(十二碼)";
+      else if (det.ownGoal) tag = "(烏龍)";
+      keyEvents.push({ minute: min, player, side, isGoal, isRed, tag });
+    }
+
+    out.push({
+      espn_id: String(ev.id || ""),
+      date: ev.date || "",
+      league_en: ev.league?.name || comp.league?.name || "",
+      home_en: hc.team?.displayName || "",
+      away_en: ac.team?.displayName || "",
+      state: stState,
+      clock,
+      homeScore: Number.isFinite(hScore) ? hScore : null,
+      awayScore: Number.isFinite(aScore) ? aScore : null,
+      events: keyEvents.slice(-8),
+    });
+  }
+  return out;
+}
+
+function rebuildLiveMatchIndex() {
+  const map = new Map();
+  const byEspnId = new Map();
+  for (const ev of state.espnEvents) {
+    if (ev.espn_id) byEspnId.set(ev.espn_id, ev);
+  }
+  const nowMs = Date.now();
+  let liveCount = 0;
+
+  for (const m of state.matches) {
+    let ev = (m.espn_event_id && byEspnId.get(String(m.espn_event_id))) || null;
+    if (!ev) {
+      const mh = m.homeTeam?.name_en || "";
+      const ma = m.awayTeam?.name_en || "";
+      ev = state.espnEvents.find((e) => teamsRoughlyMatch(mh, e.home_en) && teamsRoughlyMatch(ma, e.away_en)) || null;
+    }
+    const rr = m.runningResult || null;
+    const hkHome = rr && rr.homeScore !== null && rr.homeScore !== undefined ? Number(rr.homeScore) : null;
+    const hkAway = rr && rr.awayScore !== null && rr.awayScore !== undefined ? Number(rr.awayScore) : null;
+    const hkCornH = rr && rr.homeCorner !== null && rr.homeCorner !== undefined ? Number(rr.homeCorner) : null;
+    const hkCornA = rr && rr.awayCorner !== null && rr.awayCorner !== undefined ? Number(rr.awayCorner) : null;
+    const hkCornTot =
+      rr && rr.corner !== null && rr.corner !== undefined
+        ? Number(rr.corner)
+        : hkCornH !== null && hkCornA !== null
+          ? hkCornH + hkCornA
+          : null;
+
+    const isStartedHk = isStartedNow(m, nowMs);
+    const isEndedHk = isEndedNow(m, nowMs);
+    const st = ev ? ev.state : (isEndedHk ? "post" : isStartedHk ? "in" : "pre");
+    const hScore = ev && ev.homeScore !== null ? ev.homeScore : hkHome;
+    const aScore = ev && ev.awayScore !== null ? ev.awayScore : hkAway;
+    const clock = ev?.clock || (st === "in" ? "進行中" : st === "post" ? "完場" : "");
+
+    if (st === "in") liveCount += 1;
+    if (ev || hScore !== null || hkCornTot !== null || st === "in") {
+      map.set(m.id, {
+        matchId: m.id,
+        state: st,
+        clock,
+        homeScore: hScore,
+        awayScore: aScore,
+        corners: hkCornTot,
+        homeCorner: hkCornH,
+        awayCorner: hkCornA,
+        events: ev?.events || [],
+        source: ev ? (hkCornTot !== null ? "ESPN + 馬會角球" : "ESPN 實時") : "馬會實時",
+      });
+    }
+  }
+
+  state.liveByMatchId = map;
+  if (els.btnLiveScores) {
+    els.btnLiveScores.textContent = liveCount > 0 ? `即時比分 (${liveCount})` : "即時比分";
+  }
+  return liveCount;
+}
+
+let _liveFetchBusy = false;
+
+async function fetchLiveScoreboard(force = false) {
+  if (_liveFetchBusy) return false;
+  const nowMs = Date.now();
+  const minGap = force ? 5 * 1000 : 19 * 1000;
+  if (!force && nowMs - state.liveFetchedMs < minGap) return false;
+  _liveFetchBusy = true;
+  try {
+    const prevSig = Array.from(state.liveByMatchId.entries())
+      .map(([k, v]) => `${k}:${v.state}:${v.clock}:${v.homeScore}-${v.awayScore}`)
+      .join("|");
+    const res = await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?_=${Date.now()}`, {
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error("ESPN 即時比分暫時無回應");
+    const payload = await res.json();
+    state.espnEvents = parseEspnScoreboardPayload(payload);
+    state.liveFetchedMs = Date.now();
+    state.liveError = "";
+    rebuildLiveMatchIndex();
+    const nextSig = Array.from(state.liveByMatchId.entries())
+      .map(([k, v]) => `${k}:${v.state}:${v.clock}:${v.homeScore}-${v.awayScore}`)
+      .join("|");
+    return nextSig !== prevSig;
+  } catch (err) {
+    state.liveError = err?.message || "暫未能連線 ESPN 實時比分，已顯示馬會最新數據";
+    rebuildLiveMatchIndex();
+    return false;
+  } finally {
+    _liveFetchBusy = false;
+  }
 }
 
 function computeLifecycleSig(matches, nowMs = Date.now()) {
@@ -199,7 +421,7 @@ function getActiveMatches() {
 }
 
 function syncNavState(view) {
-  const desktopTabs = [els.btnTopPicks, els.btnParlays, els.btnTracker].filter(Boolean);
+  const desktopTabs = [els.btnTopPicks, els.btnLiveScores, els.btnParlays, els.btnTracker].filter(Boolean);
   desktopTabs.forEach((btn) => {
     const active = btn.dataset.view === view;
     btn.classList.toggle("is-active", active);
@@ -332,6 +554,7 @@ async function fetchMatches(refresh = false) {
     state.modelInfo = data.model || {};
     state.snapshotFetchedAt = data.fetched_at || 0;
     state.lastLoadedMs = Date.now();
+    rebuildLiveMatchIndex();
 
     updateStatusBanner();
     renderLeaguePills();
@@ -707,6 +930,247 @@ async function showTopPicks(silent = false) {
     );
     document.getElementById("errTopPicksBtn")?.addEventListener("click", showTopPicks);
   }
+}
+
+async function showLiveScores(silent = false) {
+  const isSilent = silent === true;
+  state.activeView = "live_scores";
+  state.selectedMatchId = null;
+  syncNavState("live_scores");
+  renderMatchList();
+  if (!isSilent && !state.liveFetchedMs) {
+    els.contentPane.innerHTML = renderStateBox("正在連線即時比分", "正在從 ESPN 全球比分同馬會同步實時比數、分鐘與角球。");
+  }
+
+  if (!state.liveFetchedMs || (!isSilent && Date.now() - state.liveFetchedMs > 15 * 1000)) {
+    await fetchLiveScoreboard(!isSilent);
+    renderMatchList();
+  }
+
+  const nowMs = Date.now();
+  const inItems = [];
+  const postItems = [];
+  const preItems = [];
+  const matchedEspnIds = new Set();
+
+  for (const m of state.matches) {
+    const live = state.liveByMatchId.get(m.id);
+    if (m.espn_event_id) matchedEspnIds.add(String(m.espn_event_id));
+    const st = live ? live.state : (isEndedNow(m, nowMs) ? "post" : isStartedNow(m, nowMs) ? "in" : "pre");
+    const an = state.staticSnapshot?.analyses?.[m.id];
+    const bp = an?.summary?.best_pick || null;
+    const item = {
+      matchId: m.id,
+      frontEndId: m.frontEndId,
+      tournament: m.tournament?.name_ch || "",
+      kickOffTime: m.kickOffTime,
+      kickOffTs: m.kickOffTs,
+      home: m.homeTeam?.name_ch || m.homeTeam?.name_en || "",
+      away: m.awayTeam?.name_ch || m.awayTeam?.name_en || "",
+      state: st,
+      clock: live?.clock || (st === "in" ? "進行中" : st === "post" ? "完場" : fmtKickOff(m.kickOffTime)),
+      homeScore: live?.homeScore ?? null,
+      awayScore: live?.awayScore ?? null,
+      corners: live?.corners ?? null,
+      homeCorner: live?.homeCorner ?? null,
+      awayCorner: live?.awayCorner ?? null,
+      events: live?.events || [],
+      oddsSuspended: Boolean(m.odds_suspended),
+      bestPick: bp,
+      tier: an?.sniper_tier?.tier || m.tier || "",
+      clickable: true,
+    };
+    if (st === "in") inItems.push(item);
+    else if (st === "post") postItems.push(item);
+    else {
+      const koMs = getKickOffMs(m);
+      if (koMs !== null && koMs - nowMs <= 12 * 3600 * 1000) {
+        preItems.push(item);
+      }
+    }
+  }
+
+  // Also include today's ESPN completed / live matches whose HKJC entry already rolled off after FT
+  for (const ev of state.espnEvents) {
+    if (matchedEspnIds.has(ev.espn_id)) continue;
+    const already = state.matches.some((m) => teamsRoughlyMatch(m.homeTeam?.name_en, ev.home_en) && teamsRoughlyMatch(m.awayTeam?.name_en, ev.away_en));
+    if (already) continue;
+    if (ev.state === "post") {
+      postItems.push({
+        matchId: null,
+        frontEndId: "ESPN",
+        tournament: ev.league_en || "國際賽事",
+        kickOffTime: ev.date,
+        kickOffTs: Date.parse(ev.date || "") / 1000 || 0,
+        home: ev.home_en,
+        away: ev.away_en,
+        state: "post",
+        clock: ev.clock || "完場",
+        homeScore: ev.homeScore,
+        awayScore: ev.awayScore,
+        corners: null,
+        homeCorner: null,
+        awayCorner: null,
+        events: ev.events || [],
+        oddsSuspended: false,
+        bestPick: null,
+        tier: "",
+        clickable: false,
+      });
+    }
+  }
+
+  if (!state.liveFilterTouched) {
+    state.liveFilter = inItems.length ? "in" : (postItems.length ? "post" : "pre");
+  }
+
+  const activeItems =
+    state.liveFilter === "post" ? postItems : (state.liveFilter === "pre" ? preItems : inItems);
+
+  const fmtLiveUpdated = () => {
+    if (!state.liveFetchedMs) return "同步中";
+    try {
+      return new Date(state.liveFetchedMs).toLocaleTimeString("zh-HK", {
+        timeZone: "Asia/Hong_Kong",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      });
+    } catch {
+      return "";
+    }
+  };
+
+  const renderLiveCard = (it) => {
+    const scoreTxt =
+      it.homeScore !== null && it.awayScore !== null
+        ? `${it.homeScore} - ${it.awayScore}`
+        : (it.state === "pre" ? "vs" : "0 - 0");
+    const cornTxt =
+      it.homeCorner !== null && it.awayCorner !== null
+        ? `角球 ${it.homeCorner}-${it.awayCorner} (共 ${it.corners})`
+        : it.corners !== null
+          ? `角球 ${it.corners}`
+          : "";
+    const evHtml = (it.events || []).length
+      ? `<div class="live-events">${it.events
+          .map((e) => {
+            const sideCh = e.side === "H" ? "主" : e.side === "A" ? "客" : "";
+            return `<span class="live-ev-item ${e.isRed ? "is-red" : ""}"><span class="mono">${esc(e.minute)}</span><span>${esc(sideCh)} ${esc(e.player)}${e.tag ? ` ${esc(e.tag)}` : ""}</span></span>`;
+          })
+          .join("")}</div>`
+      : "";
+    const totG = it.homeScore !== null && it.awayScore !== null ? Number(it.homeScore) + Number(it.awayScore) : null;
+    const pickHtml = it.bestPick
+      ? `<div class="live-pick-foot">
+          <span>模型首選：<strong>${esc(it.bestPick.market_ch)} · ${esc(it.bestPick.selection)}</strong> <span class="mono">@${fmtOdds(it.bestPick.odds)}</span></span>
+          <span class="mono u-meta-muted">${totG !== null ? `現共 ${totG} 球` : `勝率 ${fmtPct(it.bestPick.prob)}`}</span>
+        </div>`
+      : "";
+    const clockTag =
+      it.state === "in"
+        ? `<span class="quiet-flag is-pos"><span class="status-dot" aria-hidden="true"></span>${esc(it.clock || "進行中")}</span>`
+        : it.state === "post"
+          ? `<span class="tag mono">${esc(it.clock || "完場")}</span>`
+          : `<span class="tag mono">${esc(fmtKickOff(it.kickOffTime))}</span>`;
+
+    const inner = `
+      <div class="live-card-head">
+        <span><strong class="mono u-wt-500">${esc(it.frontEndId)}</strong> · ${esc(it.tournament)}</span>
+        <div class="u-row-8">
+          ${cornTxt ? `<span class="tag mono">${esc(cornTxt)}</span>` : ""}
+          ${it.oddsSuspended ? `<span class="quiet-flag is-amber">暫時封盤</span>` : ""}
+          ${clockTag}
+        </div>
+      </div>
+      <div class="live-scoreline">
+        <span class="live-team is-home">${esc(it.home)}</span>
+        <span class="live-score-box">${esc(scoreTxt)}</span>
+        <span class="live-team is-away">${esc(it.away)}</span>
+      </div>
+      ${evHtml}
+      ${pickHtml}
+    `;
+    if (it.clickable && it.matchId) {
+      return `<button class="live-card ${it.state === "in" ? "is-inplay" : ""}" data-id="${esc(it.matchId)}" type="button">${inner}</button>`;
+    }
+    return `<article class="live-card">${inner}</article>`;
+  };
+
+  const emptyBlock =
+    state.liveFilter === "in"
+      ? renderStateBox(
+          "目前暫無進行中球賽",
+          "現時未有馬會賽事正進行中。你可以切換睇「今日已完場」賽果或「即將開波」賽程。",
+          preItems.length ? `睇即將開波 (${preItems.length} 場)` : "查看今日精選",
+          preItems.length ? "liveGotoPreBtn" : "liveGotoPicksBtn"
+        )
+      : state.liveFilter === "post"
+        ? renderStateBox(
+            "暫無今日已完場紀錄",
+            "今日暫未有已完場比數紀錄，可切換睇進行中或即將開波場次。",
+            "睇即將開波",
+            "liveGotoPreBtn"
+          )
+        : renderStateBox(
+            "12 小時內暫無即將開波賽事",
+            "可以去「今日精選」或左側列表查看稍後賽程。",
+            "查看今日精選",
+            "liveGotoPicksBtn"
+          );
+
+  els.contentPane.innerHTML = `
+    <div class="section-head">
+      <div>
+        <h2>即時比分（<span class="num">${inItems.length}</span> 場進行中）</h2>
+        <p class="u-meta">瀏覽器每 20 秒直連 ESPN 全球實時比分並合併馬會即時角球，點擊馬會賽事可即時查看 7 大盤口分析。</p>
+      </div>
+      <div class="u-row-4" role="tablist" aria-label="即時比分篩選">
+        <button class="nav-tab ${state.liveFilter === "in" ? "is-active" : ""}" id="liveTabIn" type="button" role="tab" aria-selected="${state.liveFilter === "in"}">進行中 (${inItems.length})</button>
+        <button class="nav-tab ${state.liveFilter === "post" ? "is-active" : ""}" id="liveTabPost" type="button" role="tab" aria-selected="${state.liveFilter === "post"}">今日已完場 (${postItems.length})</button>
+        <button class="nav-tab ${state.liveFilter === "pre" ? "is-active" : ""}" id="liveTabPre" type="button" role="tab" aria-selected="${state.liveFilter === "pre"}">即將開波 (${preItems.length})</button>
+      </div>
+    </div>
+    <div class="live-toolbar">
+      <span class="u-meta mono">實時更新：${esc(fmtLiveUpdated())} · 每 20 秒自動刷新${state.liveError ? ` · ${esc(state.liveError)}` : ""}</span>
+      <button class="btn btn-secondary" id="btnLiveNowRefresh" type="button">即時刷新比分</button>
+    </div>
+    ${activeItems.length ? `<div class="live-grid">${activeItems.map(renderLiveCard).join("")}</div>` : emptyBlock}
+  `;
+
+  document.getElementById("liveTabIn")?.addEventListener("click", () => {
+    state.liveFilter = "in";
+    state.liveFilterTouched = true;
+    showLiveScores(true);
+  });
+  document.getElementById("liveTabPost")?.addEventListener("click", () => {
+    state.liveFilter = "post";
+    state.liveFilterTouched = true;
+    showLiveScores(true);
+  });
+  document.getElementById("liveTabPre")?.addEventListener("click", () => {
+    state.liveFilter = "pre";
+    state.liveFilterTouched = true;
+    showLiveScores(true);
+  });
+  document.getElementById("liveGotoPreBtn")?.addEventListener("click", () => {
+    state.liveFilter = "pre";
+    state.liveFilterTouched = true;
+    showLiveScores(true);
+  });
+  document.getElementById("liveGotoPicksBtn")?.addEventListener("click", () => showTopPicks(false));
+  document.getElementById("btnLiveNowRefresh")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btnLiveNowRefresh");
+    if (btn) { btn.disabled = true; btn.textContent = "刷新中"; }
+    await fetchLiveScoreboard(true);
+    renderMatchList();
+    await showLiveScores(true);
+  });
+
+  els.contentPane.querySelectorAll("button.live-card[data-id]").forEach((el) => {
+    el.addEventListener("click", () => selectMatch(el.dataset.id));
+  });
 }
 
 async function showParlays(silent = false) {
@@ -1738,7 +2202,39 @@ function renderMatchAnalysis(d) {
       ? "未達精選門檻（僅供參考）"
       : "模型綜合首選";
 
-  const detailLiveScore = isLiveNow ? fmtLiveScore(m, true) : "";
+  const detailLive = m?.id ? state.liveByMatchId.get(m.id) : null;
+  const detailLiveScore = isLiveNow || detailLive?.state === "post" ? fmtLiveScore(m, true) : "";
+  const renderDetailScoreboard = () => {
+    if (!detailLive || detailLive.homeScore === null || detailLive.awayScore === null) return "";
+    if (detailLive.state !== "in" && detailLive.state !== "post") return "";
+    const cornLine =
+      detailLive.homeCorner !== null && detailLive.awayCorner !== null
+        ? ` · 角球 ${detailLive.homeCorner} - ${detailLive.awayCorner} (共 ${detailLive.corners})`
+        : detailLive.corners !== null
+          ? ` · 角球 ${detailLive.corners}`
+          : "";
+    const evListHtml = (detailLive.events || []).length
+      ? `<div class="live-events">${detailLive.events
+          .map((e) => {
+            const sideCh = e.side === "H" ? m.homeTeam.name_ch : e.side === "A" ? m.awayTeam.name_ch : "";
+            return `<span class="live-ev-item ${e.isRed ? "is-red" : ""}"><span class="mono">${esc(e.minute)}</span><span>${esc(sideCh)} ${esc(e.player)}${e.tag ? ` ${esc(e.tag)}` : ""}</span></span>`;
+          })
+          .join("")}</div>`
+      : "";
+    return `
+      <section class="detail-scoreboard ${detailLive.state === "post" ? "is-post" : ""}" aria-label="即時比分">
+        <div class="detail-sb-main">
+          <div class="detail-sb-team is-home">${esc(m.homeTeam.name_ch)}</div>
+          <div class="detail-sb-center">
+            <div class="detail-sb-score">${detailLive.homeScore} : ${detailLive.awayScore}</div>
+            <div class="detail-sb-clock">${esc(detailLive.clock || (detailLive.state === "post" ? "完場" : "進行中"))}${esc(cornLine)} · ${esc(detailLive.source)}</div>
+          </div>
+          <div class="detail-sb-team is-away">${esc(m.awayTeam.name_ch)}</div>
+        </div>
+        ${evListHtml}
+      </section>
+    `;
+  };
   const suspSet = new Set(m.suspended_markets || []);
   const isMktSusp = (mk) => Boolean(m.odds_suspended || suspSet.has("ALL") || suspSet.has(mk));
   const mktSubHtml = (mk, bestObj) => {
@@ -1776,6 +2272,8 @@ function renderMatchAnalysis(d) {
         <span class="u-meta-muted">${esc(cleanCopy(d.data_coverage.badge))}</span>
       </div>
     </div>
+
+    ${renderDetailScoreboard()}
 
     ${
       m.odds_suspended
@@ -1964,9 +2462,11 @@ els.btnTheme?.addEventListener("click", () => {
 });
 
 els.btnRefresh.addEventListener("click", async () => {
-  await fetchMatches(true);
+  await Promise.all([fetchMatches(true), fetchLiveScoreboard(true)]);
   if (state.activeView === "match" && state.selectedMatchId) {
     await selectMatch(state.selectedMatchId);
+  } else if (state.activeView === "live_scores") {
+    await showLiveScores(true);
   } else if (state.activeView === "parlays") {
     await showParlays();
   } else if (state.activeView === "tracker") {
@@ -1977,6 +2477,7 @@ els.btnRefresh.addEventListener("click", async () => {
 });
 
 els.btnTopPicks?.addEventListener("click", showTopPicks);
+els.btnLiveScores?.addEventListener("click", showLiveScores);
 els.btnParlays?.addEventListener("click", showParlays);
 els.btnTracker?.addEventListener("click", showTracker);
 
@@ -1989,6 +2490,8 @@ if (els.mobileNav) {
         syncNavState("matches");
       } else if (tab === "top_picks") {
         showTopPicks();
+      } else if (tab === "live_scores") {
+        showLiveScores();
       } else if (tab === "parlays") {
         showParlays();
       } else if (tab === "tracker") {
@@ -2004,6 +2507,7 @@ async function refreshActiveViewSilent() {
   const savedWinY = window.scrollY;
   const savedPaneY = els.contentPane ? els.contentPane.scrollTop : 0;
   if (state.activeView === "top_picks") await showTopPicks(true);
+  else if (state.activeView === "live_scores") await showLiveScores(true);
   else if (state.activeView === "parlays") await showParlays(true);
   else if (state.activeView === "tracker") await showTracker(true);
   else if (state.activeView === "match" && state.selectedMatchId) {
@@ -2027,6 +2531,7 @@ async function applyFreshSnapshotInPlace(fresh) {
   state.snapshotFetchedAt = Number(fresh.fetched_at || 0);
   state.lastLoadedMs = Date.now();
   state.lifecycleSig = computeLifecycleSig(state.matches);
+  rebuildLiveMatchIndex();
 
   updateStatusBanner();
   renderLeaguePills();
@@ -2118,8 +2623,8 @@ window.addEventListener("online", () => {
   checkForFreshSnapshot(true);
 });
 
-// 15-second heartbeat: instant kickoff-boundary UI flip + adaptive version.json polling
-setInterval(() => {
+// 15-second heartbeat: instant kickoff-boundary UI flip + 20s ESPN real-time scores + adaptive version.json polling
+setInterval(async () => {
   const nowMs = Date.now();
   updateStatusBanner();
   if (state.matches.length) {
@@ -2129,10 +2634,20 @@ setInterval(() => {
     renderLeaguePills();
     renderMatchList();
     if (lifecycleChanged) {
-      // Match just kicked off or finished: immediately refresh main view & force server check
-      refreshActiveViewSilent();
+      await fetchLiveScoreboard(true);
+      renderMatchList();
+      await refreshActiveViewSilent();
       checkForFreshSnapshot(true);
       return;
+    }
+  }
+  if (!document.hidden && (state.activeView === "live_scores" || hasLiveOrUpcomingSoon(state.matches, nowMs))) {
+    const liveChanged = await fetchLiveScoreboard(false);
+    if (liveChanged) {
+      renderMatchList();
+      if (state.activeView === "live_scores" || state.activeView === "match") {
+        await refreshActiveViewSilent();
+      }
     }
   }
   checkForFreshSnapshot(false);
@@ -2145,4 +2660,13 @@ setInterval(() => {
   state.lifecycleSig = computeLifecycleSig(state.matches);
   await showTopPicks();
   state.lastCheckMs = Date.now();
+  // Hydrate real-time ESPN live scores in background right after first paint
+  fetchLiveScoreboard(false).then((changed) => {
+    if (changed) {
+      renderMatchList();
+      if (state.activeView === "live_scores" || state.activeView === "match") {
+        refreshActiveViewSilent();
+      }
+    }
+  });
 })();

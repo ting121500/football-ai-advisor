@@ -2061,7 +2061,7 @@ h3 {
 
   .mobile-nav {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     position: fixed;
     left: 0;
     right: 0;
@@ -2069,7 +2069,7 @@ h3 {
     z-index: 80;
     background-color: var(--surface);
     border-top: 1px solid var(--border-strong);
-    padding: 4px 8px calc(4px + env(safe-area-inset-bottom));
+    padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
   }
 
   .mnav-btn {
@@ -2142,6 +2142,206 @@ h3 {
 @media (max-width: 720px) {
   .bankroll-input {
     min-height: 44px;
+  }
+}
+
+/* =====================================================================
+   Live Scoreboard (即時比分 · 20s Real-Time ESPN + HKJC Corners)
+   ===================================================================== */
+.live-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+
+.live-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 12px;
+}
+
+.live-card {
+  width: 100%;
+  text-align: left;
+  padding: 14px 16px;
+  background-color: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.live-card:hover {
+  border-color: var(--accent-border);
+  background-color: var(--surface-raised);
+}
+
+.live-card.is-inplay {
+  border-color: var(--pos-border);
+}
+
+.live-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.live-scoreline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.live-team {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-team.is-home {
+  text-align: right;
+}
+
+.live-team.is-away {
+  text-align: left;
+}
+
+.live-score-box {
+  padding: 4px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 18px;
+  font-weight: 500;
+  color: var(--text);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.live-card.is-inplay .live-score-box {
+  border-color: var(--pos-border);
+  background-color: var(--pos-bg);
+  color: var(--pos);
+}
+
+.live-events {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.live-ev-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.live-ev-item.is-red {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.live-pick-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.detail-scoreboard {
+  padding: 16px 18px;
+  margin-bottom: 16px;
+  background-color: var(--surface);
+  border: 1px solid var(--pos-border);
+  border-radius: var(--r-md);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.detail-scoreboard.is-post {
+  border-color: var(--border-strong);
+}
+
+.detail-sb-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 16px;
+}
+
+.detail-sb-team {
+  font-family: var(--font-serif);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.detail-sb-team.is-home { text-align: right; }
+.detail-sb-team.is-away { text-align: left; }
+
+.detail-sb-center {
+  text-align: center;
+}
+
+.detail-sb-score {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 26px;
+  font-weight: 500;
+  color: var(--pos);
+  line-height: 1.1;
+}
+
+.detail-scoreboard.is-post .detail-sb-score {
+  color: var(--text);
+}
+
+.detail-sb-clock {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 720px) {
+  .live-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .detail-sb-team {
+    font-size: 15px;
+  }
+
+  .detail-sb-score {
+    font-size: 22px;
   }
 }
 

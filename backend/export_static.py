@@ -519,9 +519,11 @@ async def export_all() -> Dict[str, Any]:
     compact_matches = []
     for m in all_matches:
         om = odds_movements.get(m["id"])
+        es_sum = data_hub.espn_match_summaries.get(str(m["id"])) or {}
         compact_matches.append({
             "id": m["id"],
             "frontEndId": m["frontEndId"],
+            "espn_event_id": es_sum.get("espn_event_id"),
             "matchDate": m["matchDate"],
             "kickOffTime": m["kickOffTime"],
             "kickOffTs": m.get("kickOffTs"),
