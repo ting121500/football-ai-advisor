@@ -3568,6 +3568,9 @@ class FootballPredictorEngine:
                 "id": match["id"], "frontEndId": match["frontEndId"],
                 "kickOffTime": match["kickOffTime"], "kickOffTs": match.get("kickOffTs"),
                 "status": match["status"], "inplay": match["inplay"],
+                "odds_suspended": bool(match.get("odds_suspended")),
+                "suspended_markets": list(match.get("suspended_markets") or []),
+                "last_open_at": match.get("last_open_at"),
                 "tournament": match["tournament"],
                 "homeTeam": match["homeTeam"], "awayTeam": match["awayTeam"],
                 "runningResult": match.get("runningResult"),
@@ -3659,12 +3662,17 @@ class FootballPredictorEngine:
                     an = self.analyze_match(m, odds_movement=om)
                 if not an["consensus"]["stable"] or an["sniper_tier"]["tier"] == "NO_BET":
                     continue
+                if an["match"].get("odds_suspended"):
+                    continue
+                susp_set = set(an["match"].get("suspended_markets") or [])
+                if "ALL" in susp_set:
+                    continue
                 cov = an["data_coverage"]["level"]
                 tier_bonus = 10.0 if an["sniper_tier"]["tier"] == "S" else 0.0
                 cov_w = (18.0 if cov == "full_ml" else (6.0 if cov in ("espn_history", "espn_stats") else -10.0)) + tier_bonus
                 has_news_risk = bool(an["sniper_tier"].get("news_risk"))
 
-                # Strictly scoped to the user's 7 target markets (always include best_pick incl. split-ball lines)
+                # Strictly scoped to the user's 7 target markets (exclude currently suspended markets so every leg is bettable)
                 all_opts = (
                     an["markets"]["HAD"]["options"]
                     + an["markets"]["FHA"]["options"]
@@ -3680,6 +3688,8 @@ class FootballPredictorEngine:
                         seen_keys = {(o.get("market"), o.get("selection")) for o in all_opts}
                         if (bp_m.get("market"), bp_m.get("selection")) not in seen_keys:
                             all_opts.append(bp_m)
+                if susp_set:
+                    all_opts = [o for o in all_opts if o.get("market") not in susp_set]
                 if not all_opts:
                     continue
 

@@ -9,14 +9,15 @@ prediction results against official HKJC results, and exports a self-contained s
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from .data_fetcher import data_hub, is_match_ended, is_match_started, normalize_team_name
+from .data_fetcher import data_hub, is_match_ended, is_match_started, normalize_team_name, parse_kickoff_ts
 from .news_intel import news_engine
 from .predictor import FootballPredictorEngine
 from .tracker import OddsMovementTracker, PredictionTracker
@@ -25,6 +26,143 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 DOCS_DIR = BASE_DIR / "docs"
 DATA_OUT_DIR = DOCS_DIR / "data"
+LAST_ODDS_CACHE_PATH = DATA_OUT_DIR / "last_odds_cache.json"
+TARGET_7_MARKETS = ("HAD", "FHA", "HDC", "HIL", "FHL", "CHL", "FCH")
+MAX_CARRYOVER_AGE_SEC = 6 * 3600.0
+
+
+def _has_market_odds(odds_dict: Dict[str, Any], mk: str) -> bool:
+    val = (odds_dict or {}).get(mk)
+    if mk in ("HAD", "FHA"):
+        return bool(isinstance(val, dict) and (val.get("H") or val.get("D") or val.get("A")))
+    return bool(isinstance(val, list) and len(val) > 0)
+
+
+def merge_suspended_odds_with_cache(
+    live_matches: List[Dict[str, Any]],
+    prev_cache: Dict[str, Dict[str, Any]],
+    official_results: Any = None,
+    now_ts: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """
+    Preserve last-known open odds across temporary HKJC suspensions (封盤):
+    1) Per-market carry-over: if 1..6 markets temporarily vanish/suspend while the match is active,
+       restore last-known open odds and mark them in `suspended_markets`.
+    2) Full-match carry-over: if an active match temporarily disappears from HKJC GraphQL during
+       a brief full suspension (and is NOT ended / NOT settled in official_results), carry it over
+       with `odds_suspended=True` and `suspended_markets=["ALL"]`.
+    """
+    now = time.time() if now_ts is None else now_ts
+    settled_keys: set = set()
+    if isinstance(official_results, dict):
+        for k, v in official_results.items():
+            settled_keys.add(str(k))
+            if isinstance(v, dict):
+                if v.get("id"):
+                    settled_keys.add(str(v["id"]))
+                if v.get("frontEndId"):
+                    settled_keys.add(str(v["frontEndId"]))
+    elif isinstance(official_results, list):
+        for v in official_results:
+            if isinstance(v, dict):
+                if v.get("id"):
+                    settled_keys.add(str(v["id"]))
+                if v.get("frontEndId"):
+                    settled_keys.add(str(v["frontEndId"]))
+
+    merged: List[Dict[str, Any]] = []
+    next_cache: Dict[str, Dict[str, Any]] = {}
+    seen_ids: set = set()
+
+    for raw_m in live_matches:
+        mid = str(raw_m.get("id") or "")
+        if not mid:
+            continue
+        seen_ids.add(mid)
+        m = copy.deepcopy(raw_m)
+        prev = prev_cache.get(mid) if isinstance(prev_cache, dict) else None
+        prev_odds = (prev.get("odds") or {}) if isinstance(prev, dict) else {}
+        cur_odds = m.get("odds") or {}
+        susp_mkts = set(x for x in (m.get("suspended_markets") or []) if x != "ALL")
+
+        any_live_open = False
+        restored_any = False
+        updated_cache_odds: Dict[str, Any] = {}
+
+        for mk in TARGET_7_MARKETS:
+            if _has_market_odds(cur_odds, mk):
+                updated_cache_odds[mk] = copy.deepcopy(cur_odds[mk])
+                if mk not in susp_mkts:
+                    any_live_open = True
+            elif _has_market_odds(prev_odds, mk):
+                cur_odds[mk] = copy.deepcopy(prev_odds[mk])
+                updated_cache_odds[mk] = copy.deepcopy(prev_odds[mk])
+                susp_mkts.add(mk)
+                restored_any = True
+            else:
+                updated_cache_odds[mk] = None if mk in ("HAD", "FHA") else []
+
+        m["odds"] = cur_odds
+        has_any_after = any(_has_market_odds(cur_odds, mk) for mk in TARGET_7_MARKETS)
+        if not has_any_after:
+            # Brand-new fixture HKJC has never opened odds for yet: do not render an empty shell
+            continue
+
+        match_all_susp = bool(m.get("odds_suspended") and not any_live_open)
+        if match_all_susp:
+            m["odds_suspended"] = True
+            m["suspended_markets"] = ["ALL"] if not susp_mkts else sorted(susp_mkts)
+            m["last_open_at"] = (prev.get("updated_at") if isinstance(prev, dict) else None) or now
+        else:
+            m["odds_suspended"] = False
+            m["suspended_markets"] = sorted(susp_mkts)
+            m["last_open_at"] = (prev.get("updated_at") if (restored_any and isinstance(prev, dict)) else now)
+
+        merged.append(m)
+        next_cache[mid] = {
+            "id": mid,
+            "frontEndId": m.get("frontEndId") or "",
+            "matchDate": m.get("matchDate") or "",
+            "kickOffTime": m.get("kickOffTime") or "",
+            "kickOffTs": m.get("kickOffTs") or parse_kickoff_ts(m.get("kickOffTime")),
+            "status": m.get("status") or "",
+            "inplay": bool(m.get("inplay")),
+            "homeTeam": copy.deepcopy(m.get("homeTeam") or {}),
+            "awayTeam": copy.deepcopy(m.get("awayTeam") or {}),
+            "tournament": copy.deepcopy(m.get("tournament") or {}),
+            "runningResult": copy.deepcopy(m.get("runningResult")),
+            "odds": updated_cache_odds,
+            "updated_at": round(now, 1) if any_live_open else float((prev.get("updated_at") if isinstance(prev, dict) else now) or now),
+        }
+
+    # Carry over active matches that temporarily vanished from HKJC GraphQL during full suspension
+    for mid, prev in (prev_cache or {}).items():
+        if mid in seen_ids or not isinstance(prev, dict):
+            continue
+        fid = str(prev.get("frontEndId") or "")
+        if mid in settled_keys or (fid and fid in settled_keys):
+            continue
+        if is_match_ended(prev.get("status"), prev.get("kickOffTime"), now_ts=now):
+            continue
+        prev_upd = float(prev.get("updated_at") or 0.0)
+        if prev_upd > 0 and (now - prev_upd) > MAX_CARRYOVER_AGE_SEC:
+            continue
+        prev_odds = prev.get("odds") or {}
+        if not any(_has_market_odds(prev_odds, mk) for mk in TARGET_7_MARKETS):
+            continue
+
+        carried = copy.deepcopy(prev)
+        carried["inplay"] = is_match_started(
+            carried.get("kickOffTime"), carried.get("status"), bool(carried.get("inplay")), now_ts=now
+        )
+        carried["odds_suspended"] = True
+        carried["suspended_markets"] = ["ALL"]
+        carried["last_open_at"] = prev_upd or now
+        merged.append(carried)
+        next_cache[mid] = prev
+
+    merged.sort(key=lambda x: x.get("kickOffTime") or "")
+    return merged, next_cache
 
 
 async def export_all() -> Dict[str, Any]:
@@ -33,8 +171,42 @@ async def export_all() -> Dict[str, Any]:
     metrics = await asyncio.to_thread(predictor.train_or_load)
 
     now = time.time()
-    res = await data_hub.get_hkjc_matches(force=True)
-    all_matches = data_hub.filter_active_matches(res["matches"], now_ts=now)
+    DOCS_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Fetch live HKJC matches + recent official results in parallel so suspension carry-over never resurrects finished matches
+    res, official_results = await asyncio.gather(
+        data_hub.get_hkjc_matches(force=True),
+        data_hub.fetch_hkjc_historic_results(days_back=4),
+        return_exceptions=True,
+    )
+    if isinstance(res, Exception):
+        res = {"matches": [], "source": "Error", "error": str(res)}
+    if isinstance(official_results, Exception):
+        print(f"WARNING: Historic results fetch skipped: {official_results}")
+        official_results = {}
+
+    prev_odds_cache: Dict[str, Dict[str, Any]] = {}
+    if LAST_ODDS_CACHE_PATH.exists():
+        try:
+            loaded_oc = json.loads(LAST_ODDS_CACHE_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded_oc, dict):
+                prev_odds_cache = loaded_oc
+        except Exception:
+            pass
+
+    raw_active = data_hub.filter_active_matches(res["matches"], now_ts=now)
+    all_matches, next_odds_cache = merge_suspended_odds_with_cache(
+        raw_active, prev_odds_cache, official_results=official_results, now_ts=now
+    )
+    try:
+        LAST_ODDS_CACHE_PATH.write_text(
+            json.dumps(next_odds_cache, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
     news_map: Dict[str, Dict[str, Any]] = {}
     if all_matches:
         await asyncio.gather(
@@ -45,9 +217,6 @@ async def export_all() -> Dict[str, Any]:
             data_hub.hydrate_weather_for_matches(all_matches),
             news_engine.hydrate_for_matches(all_matches, espn_summaries=data_hub.espn_match_summaries),
         )
-
-    DOCS_DIR.mkdir(parents=True, exist_ok=True)
-    DATA_OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     # Always sync frontend files to docs/ with content-hash cache-busting for GitHub Pages
     css_bytes = (FRONTEND_DIR / "styles.css").read_bytes().replace(b"\r\n", b"\n")
@@ -71,10 +240,10 @@ async def export_all() -> Dict[str, Any]:
     odds_tracker = OddsMovementTracker()
     pred_tracker = PredictionTracker()
     try:
-        official_results = await data_hub.fetch_hkjc_historic_results(days_back=4)
-        settled_now = pred_tracker.settle_pending(official_results, now_ts=now)
-        if settled_now:
-            print(f"Settled {settled_now} pending predictions against official HKJC results.")
+        if official_results:
+            settled_now = pred_tracker.settle_pending(official_results, now_ts=now)
+            if settled_now:
+                print(f"Settled {settled_now} pending predictions against official HKJC results.")
     except Exception as exc:
         print(f"WARNING: Historic results settlement skipped: {exc}")
 
@@ -297,6 +466,11 @@ async def export_all() -> Dict[str, Any]:
                         "sharp_fair_odds": bp.get("sharp_fair_odds"),
                         "odds_discount": bp.get("odds_discount"),
                         "double_undervalued": bool(bp.get("double_undervalued")),
+                        "pick_suspended": bool(
+                            m.get("odds_suspended")
+                            or "ALL" in (m.get("suspended_markets") or [])
+                            or bp.get("market") in (m.get("suspended_markets") or [])
+                        ),
                         "pred_clv_pct": clv_v,
                         "market_vig_pct": bp.get("market_vig_pct"),
                         "key_absence_risk": bool((an.get("match_context") or {}).get("home_key_absent") or (an.get("match_context") or {}).get("away_key_absent")),
@@ -328,8 +502,9 @@ async def export_all() -> Dict[str, Any]:
     qualified_picks = [x for x in top_pick_candidates if x["sniper_tier"]["tier"] != "NO_BET"]
     export_picks = qualified_picks[:20]
 
-    # Lock pre-match S/A tier picks into the immutable live verification ledger
-    recorded_now = pred_tracker.record_picks(qualified_picks, now_ts=now)
+    # Lock only open (non-suspended) pre-match S/A tier picks into the immutable live verification ledger
+    lockable_picks = [x for x in qualified_picks if not x.get("pick_suspended")]
+    recorded_now = pred_tracker.record_picks(lockable_picks, now_ts=now)
     if recorded_now:
         print(f"Locked {recorded_now} new pre-match picks into predictions_ledger.json.")
 
@@ -352,6 +527,9 @@ async def export_all() -> Dict[str, Any]:
             "kickOffTs": m.get("kickOffTs"),
             "status": m["status"],
             "inplay": m["inplay"],
+            "odds_suspended": bool(m.get("odds_suspended")),
+            "suspended_markets": list(m.get("suspended_markets") or []),
+            "last_open_at": m.get("last_open_at"),
             "homeTeam": m["homeTeam"],
             "awayTeam": m["awayTeam"],
             "tournament": m["tournament"],
@@ -402,12 +580,19 @@ async def export_all() -> Dict[str, Any]:
     with open(snapshot_path, "w", encoding="utf-8") as f:
         json.dump(snapshot, f, ensure_ascii=False, separators=(",", ":"))
 
-    # Write lightweight (~90 byte) version manifest AFTER snapshot.json for fast 45s frontend polling
+    # Write lightweight (~90 byte) version manifest AFTER snapshot.json for fast adaptive frontend polling
+    has_live_or_soon = any(
+        bool(m.get("inplay"))
+        or bool(m.get("odds_suspended"))
+        or (m.get("kickOffTs") is not None and (now - 115 * 60) <= float(m["kickOffTs"]) <= (now + 15 * 60))
+        for m in compact_matches
+    )
     version_path = DATA_OUT_DIR / "version.json"
     version_payload = {
         "fetched_at": snapshot["fetched_at"],
         "app_hash": app_hash,
         "total": len(compact_matches),
+        "has_live_or_soon": has_live_or_soon,
     }
     with open(version_path, "w", encoding="utf-8") as f:
         json.dump(version_payload, f, ensure_ascii=False, separators=(",", ":"))

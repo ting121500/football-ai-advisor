@@ -4,7 +4,7 @@ const IS_LOCAL_API =
 
 const MAX_LIVE_MS = 120 * 60 * 1000;
 const ENDED_STATUS_TOKENS = [
-  "CLOSE", "COMPLET", "RESULT", "FINAL", "END", "SETTL",
+  "COMPLET", "RESULT", "FINAL", "END", "SETTL",
   "CANCEL", "POSTPON", "ABANDON", "VOID", "PAYOUT",
 ];
 
@@ -57,6 +57,8 @@ const state = {
   lastLoadedMs: 0,
   lastCheckMs: 0,
   snapshotFetchedAt: 0,
+  hasLiveOrSoon: false,
+  lifecycleSig: "",
   modelInfo: {},
 };
 
@@ -140,8 +142,47 @@ function isEndedNow(obj, nowMs = Date.now()) {
   const st = String(obj.status || "").toUpperCase();
   if (st && ENDED_STATUS_TOKENS.some((tok) => st.includes(tok))) return true;
   const koMs = getKickOffMs(obj);
+  // Pre-kickoff / mid-match "CLOSED" is temporary HKJC suspension (封盤), only ended if >= 85m past kickoff
+  if (st && st.includes("CLOSE")) {
+    if (koMs === null || nowMs - koMs >= 85 * 60 * 1000) return true;
+  }
   if (koMs !== null && nowMs - koMs > MAX_LIVE_MS) return true;
   return false;
+}
+
+function fmtLiveScore(m, includeCorners = false) {
+  const rr = m?.runningResult;
+  if (!rr || rr.homeScore === null || rr.homeScore === undefined || rr.awayScore === null || rr.awayScore === undefined) {
+    return "";
+  }
+  let txt = `${rr.homeScore} - ${rr.awayScore}`;
+  if (includeCorners) {
+    const corn =
+      rr.corner !== null && rr.corner !== undefined
+        ? rr.corner
+        : rr.homeCorner !== null && rr.homeCorner !== undefined && rr.awayCorner !== null && rr.awayCorner !== undefined
+          ? Number(rr.homeCorner) + Number(rr.awayCorner)
+          : null;
+    if (corn !== null && Number.isFinite(Number(corn))) {
+      txt += ` · ${corn} 角`;
+    }
+  }
+  return txt;
+}
+
+function computeLifecycleSig(matches, nowMs = Date.now()) {
+  return (matches || [])
+    .map((m) => `${m.id}:${isEndedNow(m, nowMs) ? "E" : isStartedNow(m, nowMs) ? "L" : "U"}`)
+    .join("|");
+}
+
+function hasLiveOrUpcomingSoon(matches, nowMs = Date.now()) {
+  if (state.hasLiveOrSoon) return true;
+  return (matches || []).some((m) => {
+    if (m.odds_suspended || isStartedNow(m, nowMs)) return !isEndedNow(m, nowMs);
+    const koMs = getKickOffMs(m);
+    return koMs !== null && koMs - nowMs <= 10 * 60 * 1000 && koMs - nowMs >= -115 * 60 * 1000;
+  });
 }
 
 function isStartedNow(obj, nowMs = Date.now()) {
@@ -397,9 +438,11 @@ function renderMatchList() {
       const had = m.odds?.HAD;
       const isSelected = m.id === state.selectedMatchId;
       const isLive = isStartedNow(m, nowMs);
+      const liveScore = isLive ? fmtLiveScore(m, false) : "";
       const flags = [];
       if (m.tier === "S") flags.push(`<span class="tag tag-amber">S 級</span>`);
-      if (isLive) flags.push(`<span class="quiet-flag is-pos"><span class="status-dot" aria-hidden="true"></span>進行中</span>`);
+      if (isLive) flags.push(`<span class="quiet-flag is-pos"><span class="status-dot" aria-hidden="true"></span>進行中${liveScore ? ` ${esc(liveScore)}` : ""}</span>`);
+      if (m.odds_suspended) flags.push(`<span class="quiet-flag is-amber">暫時封盤</span>`);
       if (m.has_news_risk) flags.push(`<span class="quiet-flag is-danger"><span class="status-dot is-danger" aria-hidden="true"></span>新聞警號</span>`);
       else if (m.odds_movement?.has_steam) flags.push(`<span class="quiet-flag is-amber">跌水</span>`);
 
@@ -1695,6 +1738,16 @@ function renderMatchAnalysis(d) {
       ? "未達精選門檻（僅供參考）"
       : "模型綜合首選";
 
+  const detailLiveScore = isLiveNow ? fmtLiveScore(m, true) : "";
+  const suspSet = new Set(m.suspended_markets || []);
+  const isMktSusp = (mk) => Boolean(m.odds_suspended || suspSet.has("ALL") || suspSet.has(mk));
+  const mktSubHtml = (mk, bestObj) => {
+    const parts = [];
+    if (isMktSusp(mk)) parts.push(`<span class="tag tag-amber">暫時封盤 · 最後開盤價</span>`);
+    else if (bestObj) parts.push(`<span class="panel-sub">${esc(bestObj.selection)}</span>`);
+    return parts.join("");
+  };
+
   els.contentPane.innerHTML = `
     <button class="btn-back-mobile" id="btnBackMobile" type="button">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1711,7 +1764,8 @@ function renderMatchAnalysis(d) {
           <span>${esc(m.tournament.name_ch)}</span>
           <span>·</span>
           <span class="mono">${fmtKickOff(m.kickOffTime)}</span>
-          ${isLiveNow ? `<span class="quiet-flag is-pos"><span class="status-dot" aria-hidden="true"></span>進行中</span>` : ""}
+          ${isLiveNow ? `<span class="quiet-flag is-pos"><span class="status-dot" aria-hidden="true"></span>進行中${detailLiveScore ? ` ${esc(detailLiveScore)}` : ""}</span>` : ""}
+          ${m.odds_suspended ? `<span class="quiet-flag is-amber">暫時封盤</span>` : ""}
         </div>
         <h2 class="detail-title">${esc(m.homeTeam.name_ch)} <span class="u-muted u-wt-400">vs</span> ${esc(m.awayTeam.name_ch)}</h2>
         <div class="detail-sub">${esc(m.homeTeam.name_en)} vs ${esc(m.awayTeam.name_en)}</div>
@@ -1722,6 +1776,12 @@ function renderMatchAnalysis(d) {
         <span class="u-meta-muted">${esc(cleanCopy(d.data_coverage.badge))}</span>
       </div>
     </div>
+
+    ${
+      m.odds_suspended
+        ? `<div class="nobet-alert" role="status"><strong>馬會暫時封盤：</strong>以下保留最後一次開盤賠率與模型分析供參考，重開盤後系統會自動更新實盤。</div>`
+        : ""
+    }
 
     ${
       st.tier === "NO_BET"
@@ -1860,19 +1920,19 @@ function renderMatchAnalysis(d) {
     </section>
 
     <div class="markets-grid">
-      ${hadRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">主客和 (HAD)</h3>${mkts.HAD?.best ? `<span class="panel-sub">${esc(mkts.HAD.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>選項</th><th class="is-num">賠率</th><th class="is-num">勝率</th><th class="is-num">EV</th></tr></thead><tbody>${hadRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>主客和 (HAD)</span><span>暫未開盤</span></div>`}
+      ${hadRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">主客和 (HAD)</h3>${mktSubHtml("HAD", mkts.HAD?.best)}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>選項</th><th class="is-num">賠率</th><th class="is-num">勝率</th><th class="is-num">EV</th></tr></thead><tbody>${hadRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>主客和 (HAD)</span><span>暫未開盤</span></div>`}
 
-      ${hdcRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">讓球盤 (HDC)</h3>${mkts.HDC?.best ? `<span class="panel-sub">${esc(mkts.HDC.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>讓球選項</th><th class="is-num">賠率</th><th class="is-num">贏盤率</th><th class="is-num">EV</th></tr></thead><tbody>${hdcRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>讓球盤 (HDC)</span><span>暫未開盤</span></div>`}
+      ${hdcRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">讓球盤 (HDC)</h3>${mktSubHtml("HDC", mkts.HDC?.best)}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>讓球選項</th><th class="is-num">賠率</th><th class="is-num">贏盤率</th><th class="is-num">EV</th></tr></thead><tbody>${hdcRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>讓球盤 (HDC)</span><span>暫未開盤</span></div>`}
 
-      ${hilRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">入球大細 (HIL)</h3>${mkts.HIL?.best ? `<span class="panel-sub">${esc(mkts.HIL.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>球數線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${hilRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>入球大細 (HIL)</span><span>暫未開盤</span></div>`}
+      ${hilRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">入球大細 (HIL)</h3>${mktSubHtml("HIL", mkts.HIL?.best)}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>球數線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${hilRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>入球大細 (HIL)</span><span>暫未開盤</span></div>`}
 
-      ${fhlRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場入球大細 (FHL)</h3>${mkts.FHL?.best ? `<span class="panel-sub">${esc(mkts.FHL.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場球數線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${fhlRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場入球大細 (FHL)</span><span>暫未開盤</span></div>`}
+      ${fhlRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場入球大細 (FHL)</h3>${mktSubHtml("FHL", mkts.FHL?.best)}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場球數線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${fhlRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場入球大細 (FHL)</span><span>暫未開盤</span></div>`}
 
-      ${chlRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">角球大細 (CHL)</h3>${mkts.CHL?.best ? `<span class="panel-sub">${esc(mkts.CHL.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>角球線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${chlRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>角球大細 (CHL)</span><span>暫未開盤</span></div>`}
+      ${chlRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">角球大細 (CHL)</h3>${mktSubHtml("CHL", mkts.CHL?.best)}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>角球線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${chlRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>角球大細 (CHL)</span><span>暫未開盤</span></div>`}
 
-      ${fchRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場角球大細 (FCH)</h3>${mkts.FCH?.best ? `<span class="panel-sub">${esc(mkts.FCH.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場角球線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${fchRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場角球大細 (FCH)</span><span>暫未開盤</span></div>`}
+      ${fchRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場角球大細 (FCH)</h3>${mktSubHtml("FCH", mkts.FCH?.best)}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場角球線</th><th class="is-num">賠率</th><th class="is-num">命中率</th><th class="is-num">EV</th></tr></thead><tbody>${fchRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場角球大細 (FCH)</span><span>暫未開盤</span></div>`}
 
-      ${fhaRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場主客和 (FHA)</h3>${mkts.FHA?.best ? `<span class="panel-sub">${esc(mkts.FHA.best.selection)}</span>` : ""}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場選項</th><th class="is-num">賠率</th><th class="is-num">勝率</th><th class="is-num">EV</th></tr></thead><tbody>${fhaRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場主客和 (FHA)</span><span>暫未開盤</span></div>`}
+      ${fhaRows ? `<section class="panel"><div class="panel-head"><h3 class="panel-title">半場主客和 (FHA)</h3>${mktSubHtml("FHA", mkts.FHA?.best)}</div><div class="table-wrap"><table class="data-table"><thead><tr><th>半場選項</th><th class="is-num">賠率</th><th class="is-num">勝率</th><th class="is-num">EV</th></tr></thead><tbody>${fhaRows}</tbody></table></div></section>` : `<div class="empty-market-note"><span>半場主客和 (FHA)</span><span>暫未開盤</span></div>`}
     </div>
 
     <section class="panel">
@@ -1940,41 +2000,45 @@ if (els.mobileNav) {
 
 let _autoReloadBusy = false;
 
-async function applyFreshSnapshotInPlace(fresh) {
+async function refreshActiveViewSilent() {
   const savedWinY = window.scrollY;
   const savedPaneY = els.contentPane ? els.contentPane.scrollTop : 0;
-  state.staticSnapshot = fresh;
-  state.matches = fresh.matches || [];
-  state.leagues = fresh.leagues || [];
-  state.modelInfo = fresh.model || {};
-  state.snapshotFetchedAt = Number(fresh.fetched_at || 0);
-  state.lastLoadedMs = Date.now();
-
-  updateStatusBanner();
-  renderLeaguePills();
-  renderMatchList();
-
   if (state.activeView === "top_picks") await showTopPicks(true);
   else if (state.activeView === "parlays") await showParlays(true);
   else if (state.activeView === "tracker") await showTracker(true);
   else if (state.activeView === "match" && state.selectedMatchId) {
-    if (fresh.analyses?.[state.selectedMatchId]) {
+    if (IS_LOCAL_API || state.staticSnapshot?.analyses?.[state.selectedMatchId]) {
       await selectMatch(state.selectedMatchId, true);
     } else {
       await showTopPicks(true);
     }
   }
-
   requestAnimationFrame(() => {
     window.scrollTo(0, savedWinY);
     if (els.contentPane) els.contentPane.scrollTop = savedPaneY;
   });
 }
 
+async function applyFreshSnapshotInPlace(fresh) {
+  state.staticSnapshot = fresh;
+  state.matches = fresh.matches || [];
+  state.leagues = fresh.leagues || [];
+  state.modelInfo = fresh.model || {};
+  state.snapshotFetchedAt = Number(fresh.fetched_at || 0);
+  state.lastLoadedMs = Date.now();
+  state.lifecycleSig = computeLifecycleSig(state.matches);
+
+  updateStatusBanner();
+  renderLeaguePills();
+  renderMatchList();
+  await refreshActiveViewSilent();
+}
+
 async function checkForFreshSnapshot(forceCheck = false) {
   if (_autoReloadBusy || document.hidden) return;
   const nowMs = Date.now();
-  const minGap = forceCheck ? 8 * 1000 : 25 * 1000;
+  const fastMode = hasLiveOrUpcomingSoon(state.matches, nowMs);
+  const minGap = forceCheck ? 6 * 1000 : (fastMode ? 14 * 1000 : 28 * 1000);
   if (nowMs - state.lastCheckMs < minGap) return;
   state.lastCheckMs = nowMs;
   _autoReloadBusy = true;
@@ -1982,20 +2046,18 @@ async function checkForFreshSnapshot(forceCheck = false) {
   try {
     if (IS_LOCAL_API) {
       await fetchMatches(false);
-      if (state.activeView === "top_picks") await showTopPicks(true);
-      else if (state.activeView === "parlays") await showParlays(true);
-      else if (state.activeView === "tracker") await showTracker(true);
-      else if (state.activeView === "match" && state.selectedMatchId) await selectMatch(state.selectedMatchId, true);
+      await refreshActiveViewSilent();
       return;
     }
 
     const prevTs = Number(state.snapshotFetchedAt || 0);
     let needSnapshotFetch = false;
 
-    // 1. Poll tiny ~90-byte version.json first (zero bandwidth overhead, instant cache bypass)
+    // 1. Poll tiny ~90-byte version.json first (15s during live/kickoff/suspended, 30s quiet)
     const vRes = await fetch(`./data/version.json?t=${Date.now()}`, { cache: "no-store" });
     if (vRes.ok) {
       const ver = await vRes.json();
+      state.hasLiveOrSoon = Boolean(ver.has_live_or_soon);
       // Auto self-upgrade open tabs when a newer JS/CSS bundle is deployed
       if (APP_BUILD_HASH && ver.app_hash && ver.app_hash !== APP_BUILD_HASH) {
         let guarded = "";
@@ -2056,19 +2118,31 @@ window.addEventListener("online", () => {
   checkForFreshSnapshot(true);
 });
 
+// 15-second heartbeat: instant kickoff-boundary UI flip + adaptive version.json polling
 setInterval(() => {
+  const nowMs = Date.now();
   updateStatusBanner();
   if (state.matches.length) {
+    const nextSig = computeLifecycleSig(state.matches, nowMs);
+    const lifecycleChanged = Boolean(state.lifecycleSig && nextSig !== state.lifecycleSig);
+    state.lifecycleSig = nextSig;
     renderLeaguePills();
     renderMatchList();
+    if (lifecycleChanged) {
+      // Match just kicked off or finished: immediately refresh main view & force server check
+      refreshActiveViewSilent();
+      checkForFreshSnapshot(true);
+      return;
+    }
   }
   checkForFreshSnapshot(false);
-}, 30 * 1000);
+}, 15 * 1000);
 
 // Boot
 (async function init() {
   initTheme();
   await fetchMatches(false);
+  state.lifecycleSig = computeLifecycleSig(state.matches);
   await showTopPicks();
   state.lastCheckMs = Date.now();
 })();

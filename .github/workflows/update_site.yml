@@ -2,9 +2,14 @@ name: Update Football AI Advisor Data
 
 on:
   schedule:
-    # Off-peak 30-min fallback cron; primary exact 15m cadence is driven by cron-job.org workflow_dispatch
+    # Off-peak 30-min fallback cron; primary cadence is driven by cron-job.org workflow_dispatch (5m/15m adaptive)
     - cron: '8,38 * * * *'
   workflow_dispatch:
+    inputs:
+      force_run:
+        description: 'Force full refresh even outside 15-min / live-match windows'
+        required: false
+        default: 'false'
 
 permissions:
   contents: write
@@ -20,17 +25,71 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Smart cadence gate (5-min when kickoff/live/suspended, 15-min baseline otherwise)
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_RUN: ${{ github.event.inputs.force_run }}
+        run: |
+          python3 - << 'PY'
+          import json, os, time
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          now = time.time()
+          utc_min = datetime.now(timezone.utc).minute
+          ev = os.environ.get("EVENT_NAME", "")
+          force = str(os.environ.get("FORCE_RUN", "")).lower() == "true"
+
+          reason = ""
+          should_run = False
+          if ev == "schedule" or force:
+              should_run, reason = True, f"event={ev}/force={force}"
+          elif (utc_min % 15) <= 2:
+              should_run, reason = True, f"15-min baseline (min={utc_min:02d})"
+          else:
+              sp = Path("docs/data/snapshot.json")
+              if not sp.exists():
+                  should_run, reason = True, "missing snapshot.json"
+              else:
+                  snap = json.loads(sp.read_text(encoding="utf-8"))
+                  age_min = (now - float(snap.get("fetched_at") or 0.0)) / 60.0
+                  if age_min >= 13.5:
+                      should_run, reason = True, f"snapshot age {age_min:.1f}m >= 13.5m"
+                  else:
+                      for m in (snap.get("matches") or []):
+                          ko = m.get("kickOffTs")
+                          if m.get("odds_suspended"):
+                              should_run, reason = True, f"suspended match {m.get('frontEndId')}"
+                              break
+                          if m.get("inplay"):
+                              should_run, reason = True, f"inplay match {m.get('frontEndId')}"
+                              break
+                          if ko is not None and (now - 115 * 60) <= float(ko) <= (now + 12 * 60):
+                              should_run, reason = True, f"kickoff/live window {m.get('frontEndId')}"
+                              break
+                      if not should_run:
+                          reason = f"quiet window (min={utc_min:02d}, age={age_min:.1f}m, no kickoff/live/suspended)"
+
+          print(f"Smart cadence gate: should_run={should_run} ({reason})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"should_run={'true' if should_run else 'false'}\n")
+          PY
+
       - name: Compute current ISO week key for automatic weekly ML retraining
         id: week
+        if: steps.gate.outputs.should_run == 'true'
         run: echo "key=$(date +%Y-W%V)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python 3.12
+        if: steps.gate.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           cache: 'pip'
 
       - name: Restore weekly 8-season dataset, ESPN history, and trained v9 ML weights
+        if: steps.gate.outputs.should_run == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -48,15 +107,18 @@ jobs:
             ml-v9-
 
       - name: Install dependencies
+        if: steps.gate.outputs.should_run == 'true'
         run: pip install -r requirements.txt
 
       - name: Fetch live odds, run calibrated v9 ML ensemble, settle results, and export docs snapshot
+        if: steps.gate.outputs.should_run == 'true'
         env:
           HISTORICAL_CACHE_MAX_AGE_HOURS: "168"
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
         run: python -m backend.export_static
 
       - name: Commit updated snapshot to GitHub Pages
+        if: steps.gate.outputs.should_run == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

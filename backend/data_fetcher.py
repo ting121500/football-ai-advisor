@@ -41,9 +41,11 @@ HKJC_HEADERS = {
     "Referer": "https://bet.hkjc.com/",
 }
 
-# Match statuses that indicate a match has finished, been cancelled, or is no longer active
+# Match statuses that indicate a match has permanently finished or been cancelled/postponed.
+# Note: "CLOSED" is intentionally NOT unconditional here because HKJC also uses CLOSED/SUSPENDED
+# during temporary pre-kickoff or mid-match betting suspensions (封盤).
 ENDED_MATCH_STATUSES = {
-    "CLOSED", "COMPLETED", "COMPLETE", "RESULT", "RESULTS",
+    "COMPLETED", "COMPLETE", "RESULT", "RESULTS",
     "FINAL", "FINALIZED", "ENDED", "END", "FT", "AET", "PEN",
     "SETTLED", "PAYOUT", "ABANDONED", "CANCELLED", "CANCELED",
     "POSTPONED", "VOID", "SUSPENDED_FINAL", "MATCH_ENDED",
@@ -506,11 +508,15 @@ def is_match_ended(
     st = (status or "").strip().upper()
     if st in ENDED_MATCH_STATUSES:
         return True
-    if any(tok in st for tok in ("CLOSE", "COMPLET", "RESULT", "FINAL", "CANCEL", "POSTPON", "ABANDON", "SETTL", "VOID")):
+    if any(tok in st for tok in ("COMPLET", "RESULT", "FINAL", "CANCEL", "POSTPON", "ABANDON", "SETTL", "VOID")):
         return True
     ko_ts = parse_kickoff_ts(kickoff_iso)
+    now = time.time() if now_ts is None else now_ts
+    # "CLOSED" before kickoff or during the first 85 minutes of play is a temporary HKJC suspension (封盤), not FT
+    if "CLOSE" in st:
+        if ko_ts is None or (now - ko_ts) >= 85.0 * 60.0:
+            return True
     if ko_ts is not None:
-        now = time.time() if now_ts is None else now_ts
         if (now - ko_ts) > (max_live_minutes * 60.0):
             return True
     return False
@@ -625,27 +631,34 @@ def _parse_hkjc_pools(fo_pools: List[Dict[str, Any]]) -> Dict[str, Any]:
         "HFT": [],
         "FHA": None,
     }
+    suspended_markets: set = set()
     for pool in fo_pools or []:
         otype = pool.get("oddsType")
         status = pool.get("status")
+        status_u = str(status or "").strip().upper()
+        pool_is_susp = any(tok in status_u for tok in ("SUSPEND", "CLOSE", "STOP"))
         inplay = bool(pool.get("inplay"))
         lines = pool.get("lines") or []
 
-        if otype in ("HAD", "FHA") and lines:
-            main_line = next((ln for ln in lines if ln.get("main")), lines[0])
-            odds_map: Dict[str, float] = {}
-            for c in main_line.get("combinations") or []:
-                od = _parse_float(c.get("currentOdds"))
-                if od and od > 1.0:
-                    odds_map[c.get("str", "")] = od
-            if odds_map:
-                parsed[otype] = {
-                    "status": status,
-                    "inplay": inplay,
-                    "H": odds_map.get("H"),
-                    "D": odds_map.get("D"),
-                    "A": odds_map.get("A"),
-                }
+        if otype in ("HAD", "FHA"):
+            if lines:
+                main_line = next((ln for ln in lines if ln.get("main")), lines[0])
+                odds_map: Dict[str, float] = {}
+                for c in main_line.get("combinations") or []:
+                    od = _parse_float(c.get("currentOdds"))
+                    if od and od > 1.0:
+                        odds_map[c.get("str", "")] = od
+                if odds_map:
+                    parsed[otype] = {
+                        "status": status,
+                        "inplay": inplay,
+                        "H": odds_map.get("H"),
+                        "D": odds_map.get("D"),
+                        "A": odds_map.get("A"),
+                    }
+            if pool_is_susp or not parsed[otype]:
+                if pool_is_susp:
+                    suspended_markets.add(otype)
 
         elif otype == "HDC":
             for ln in lines:
@@ -667,6 +680,8 @@ def _parse_hkjc_pools(fo_pools: List[Dict[str, Any]]) -> Dict[str, Any]:
                         "A": odds_map["A"],
                     })
             parsed["HDC"].sort(key=lambda x: (not x["main"], x["condition"]))
+            if pool_is_susp:
+                suspended_markets.add("HDC")
 
         elif otype in ("HIL", "CHL", "FHL", "FCH"):
             for ln in lines:
@@ -688,6 +703,8 @@ def _parse_hkjc_pools(fo_pools: List[Dict[str, Any]]) -> Dict[str, Any]:
                         "L": odds_map["L"],
                     })
             parsed[otype].sort(key=lambda x: (not x["main"], x["condition"]))
+            if pool_is_susp:
+                suspended_markets.add(otype)
 
         elif otype == "CRS" and lines:
             main_line = next((ln for ln in lines if ln.get("main")), lines[0])
@@ -709,6 +726,7 @@ def _parse_hkjc_pools(fo_pools: List[Dict[str, Any]]) -> Dict[str, Any]:
                     combos.append({"code": s, "odds": od})
             parsed["HFT"] = combos
 
+    parsed["_suspended_markets"] = sorted(suspended_markets)
     return parsed
 
 
@@ -829,6 +847,7 @@ class FootballDataHub:
 
                 merged_pools = list(m.get("foPools") or []) + extra_pools_by_id.get(mid, [])
                 pools = _parse_hkjc_pools(merged_pools)
+                susp_mkts = list(pools.pop("_suspended_markets", []))
                 running = m.get("runningResult")
                 ko_ts = parse_kickoff_ts(kickoff_iso)
                 status_str = status_raw.upper()
@@ -838,8 +857,14 @@ class FootballDataHub:
                     or (ko_ts is not None and now >= ko_ts)
                 )
 
-                if not pools["HAD"] and not pools["HDC"] and not pools["HIL"] and not pools["CHL"]:
-                    continue
+                has_any_odds = bool(
+                    pools["HAD"] or pools["FHA"] or pools["HDC"]
+                    or pools["HIL"] or pools["FHL"] or pools["CHL"] or pools["FCH"]
+                )
+                match_is_closed = "CLOSE" in status_str or "SUSPEND" in status_str
+                odds_suspended = bool((not has_any_odds) or match_is_closed)
+                if not has_any_odds:
+                    susp_mkts = ["ALL"]
 
                 formatted.append({
                     "id": mid,
@@ -849,6 +874,8 @@ class FootballDataHub:
                     "kickOffTs": ko_ts,
                     "status": status_raw,
                     "inplay": is_live_now,
+                    "odds_suspended": odds_suspended,
+                    "suspended_markets": susp_mkts,
                     "homeTeam": {
                         "id": str(home.get("id", "")),
                         "name_en": home.get("name_en") or "",
